@@ -1,10 +1,69 @@
 import hashlib
+import hmac
 import json
 import os
 import re
+import time
+
+from config import H5_HMAC_SECRET, H5_PAGE_TTL_SECONDS, CACHE_TTL_SECONDS, PUBLIC_BASE_URL
+
+
+def text(val) -> str:
+    """安全取值转文本，三个流程统一走这里。
+
+    不能用 `str(val or "").strip()`：数量等数值字段为 0 时会被吞成空串，
+    门卫看到的是「—」而不是「0」。
+    """
+    return "" if val is None else str(val).strip()
+
+
+def safe_compare(a: str, b: str) -> bool:
+    """常量时间比较，且不对非 ASCII 崩溃。
+
+    hmac.compare_digest 传 str 时只接受 ASCII，一个中文 Token 头就会抛
+    TypeError → 500 + 堆栈。统一按 UTF-8 字节比较，既保持恒定时间又安全。
+    """
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+# 模板里留的唯一占位。生成时整段替换成真数据岛，模板本身不含任何 Python 拼接
+DATA_ISLAND_PLACEHOLDER = '<script type="application/json" id="doc-data">null</script>'
+
+
+def make_h5_builder(template_file: str):
+    """按模板路径造一个 build(doc_data, data_hash) 函数，三个流程共用同一套注入逻辑。
+
+    只把 JSON 塞进数据岛，不往 HTML 里拼业务字段（防存储型 XSS）。
+    """
+
+    def build(doc_data: dict, data_hash: str = "") -> str:
+        """把业务数据注入模板的数据岛，返回完整 HTML。
+
+        data_hash 会写成两处：头部注释（供下次比对）和 token 字段（724 页显示核验码）。
+        `</` 转义为 `<\\/` 防止备注里出现 `</script>` 提前闭合数据岛。
+        """
+        # token 即页面核验码（724 模板会显示前 12 位）。注入发生在这里，
+        # 不参与 calc_doc_fingerprint，所以不影响缓存判重。
+        doc = dict(doc_data, token=data_hash or "")
+        data_json = json.dumps(doc, ensure_ascii=False).replace("</", "<\\/")
+        with open(template_file, "r", encoding="utf-8") as f:
+            html = f.read()
+        if DATA_ISLAND_PLACEHOLDER not in html:
+            raise RuntimeError(f"模板缺少数据岛占位: {template_file}")
+
+        island = f'<script type="application/json" id="doc-data">{data_json}</script>'
+        prefix = f"<!-- DATA_HASH: {data_hash} -->\n" if data_hash else ""
+        return prefix + html.replace(DATA_ISLAND_PLACEHOLDER, island, 1)
+
+    return build
 
 
 def calc_doc_fingerprint(doc_data: dict) -> str:
+    """对渲染数据算指纹，用于判断"数据是否变了"。
+
+    只对业务字段算，剔除 snapshotAt（每次查库都会变，留着等于永远不同）；
+    键排序后再序列化，保证同样的数据得到同样的哈希。
+    """
     ignored_keys = {"generatedAt", "snapshotAt"}
     payload = {k: v for k, v in doc_data.items() if k not in ignored_keys}
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -12,6 +71,7 @@ def calc_doc_fingerprint(doc_data: dict) -> str:
 
 
 def extract_existing_fingerprint(file_path: str) -> str:
+    """从已生成页面的头部注释里取指纹；文件不存在或没这段注释都返回空串。"""
     if not os.path.isfile(file_path):
         return ""
     try:
@@ -24,45 +84,130 @@ def extract_existing_fingerprint(file_path: str) -> str:
 
 
 def read_html_file(file_path: str) -> str:
+    """读已落盘的页面（统一 utf-8，与写入一致）。"""
     with open(file_path, "r", encoding="utf-8") as f:
         return f.read()
 
 
 def format_display_path(file_path: str) -> str:
+    """转成日志/返回值里的展示路径：绝对路径 + 正斜杠（Windows 下也好看）。"""
     return os.path.abspath(file_path).replace("\\", "/")
 
 
-def generate_or_read_page(req_id: str, output_dir: str, url_prefix: str, query_fn, render_fn) -> dict:
-    doc_data = query_fn(req_id)
-    new_hash = calc_doc_fingerprint(doc_data)
+# ---------------- H5 访问签名 / 过期 ----------------
 
+def sign_page(req_id: str, exp: int) -> str:
+    """签名串 = '{requestid}.{exp}'，HMAC-SHA256 十六进制前 16 位。
+
+    exp=0 表示「不过期」（二维码印在纸质单上，单位寿命多长就得能扫多久），
+    签名仍绑死单号，转发到别的单号上依旧无效。
+    """
+    msg = f"{req_id}.{exp}".encode("utf-8")
+    return hmac.new(H5_HMAC_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:16]
+
+
+def make_page_url(url_prefix: str, req_id: str) -> str:
+    """未配置密钥时返回裸 URL（旧行为，永不过期）；
+    配置了密钥则附带 s=签名；EXIT_PAGE_TTL_SECONDS>0 时再带 e=过期时间。
+    配了 EXIT_PUBLIC_BASE_URL 则返回绝对地址，OA 无需再拼域名。
+    """
+    base = f"{url_prefix}/{req_id}.html"
+    if H5_HMAC_SECRET:
+        if H5_PAGE_TTL_SECONDS > 0:
+            exp = int(time.time()) + H5_PAGE_TTL_SECONDS
+            base = f"{base}?e={exp}&s={sign_page(req_id, exp)}"
+        else:
+            base = f"{base}?s={sign_page(req_id, 0)}"
+    return f"{PUBLIC_BASE_URL}{base}" if PUBLIC_BASE_URL else base
+
+
+def verify_page_token(req_id: str, exp: str, sig: str) -> tuple:
+    """返回 (ok, reason)。未配置密钥时直接放行。
+
+    e 可缺省（=永不过期），但签名里绑了 exp 值，所以带过期签名的 URL
+    不能靠删掉 e 来绕过过期检查。
+    """
+    if not H5_HMAC_SECRET:
+        return True, ""
+    if not sig:
+        return False, "缺少签名参数"
+    exp_int = 0
+    if exp:
+        try:
+            exp_int = int(exp)
+        except ValueError:
+            return False, "签名参数格式错误"
+    if not safe_compare(sig, sign_page(req_id, exp_int)):
+        return False, "签名校验失败"
+    if exp_int and time.time() > exp_int:
+        return False, "链接已过期"
+    return True, ""
+
+
+# ---------------- 页面生成与缓存 ----------------
+
+def _atomic_write(file_path: str, html_str: str) -> None:
+    """tmp + os.replace：避免并发/异常时门卫扫到半截 HTML。"""
+    tmp = f"{file_path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(html_str)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, file_path)
+
+
+def generate_or_read_page(req_id: str, output_dir: str, url_prefix: str, query_fn, render_fn) -> dict:
+    """核心入口：优先复用缓存页，缓存失效/过期才查库重渲染。
+
+    决策顺序（改动这里务必同步 MANUAL 第 5 章）：
+      1. 文件存在且 mtime 在 CACHE_TTL_SECONDS 内 → 直接返回，**完全不查库**。
+         这样门卫扫码不受数据库可用性影响，也是"改了 OA 数据页面不刷新"的原因。
+      2. 否则查库 → 算指纹 → 渲染 → 原子写盘。
+    返回值里的 action 只有 read_existing 和 overwrite_and_read 两种。
+    """
     os.makedirs(output_dir, exist_ok=True)
     file_path = os.path.join(output_dir, f"{req_id}.html")
     display_file = format_display_path(file_path)
+    page_url = make_page_url(url_prefix, req_id)
 
     file_exists = os.path.isfile(file_path)
+
+    # TTL 内直接复用：不查库。这是缓存的意义，也让门卫扫码不依赖数据库实时可用
+    if file_exists and CACHE_TTL_SECONDS > 0:
+        try:
+            fresh = (time.time() - os.path.getmtime(file_path)) < CACHE_TTL_SECONDS
+        except OSError:
+            fresh = False
+        if fresh:
+            existing_hash = extract_existing_fingerprint(file_path)
+            if existing_hash:
+                existing_html = read_html_file(file_path)
+                return {
+                    "code": 200,
+                    "msg": "本地单页存在且在缓存有效期内，直接读取",
+                    "action": "read_existing",
+                    "fileExists": True,
+                    "requestid": req_id,
+                    "hash": existing_hash,
+                    "file": display_file,
+                    "url": page_url,
+                    "htmlLength": len(existing_html),
+                }
+
+    doc_data = query_fn(req_id)
+    new_hash = calc_doc_fingerprint(doc_data)
     old_hash = extract_existing_fingerprint(file_path) if file_exists else ""
 
-    if file_exists and old_hash and old_hash == new_hash:
-        existing_html = read_html_file(file_path)
-        return {
-            "code": 200,
-            "msg": "本地单页已存在且指纹一致，直接读取现有单页",
-            "action": "read_existing",
-            "fileExists": True,
-            "requestid": req_id,
-            "hash": new_hash,
-            "file": display_file,
-            "url": f"{url_prefix}/{req_id}.html",
-            "htmlLength": len(existing_html),
-        }
-
     html_str = render_fn(doc_data, data_hash=new_hash)
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.write(html_str)
+    _atomic_write(file_path, html_str)
 
     saved_html = read_html_file(file_path)
-    reason = "本地单页不存在，已生成新版本并读取" if not file_exists else "指纹已变更，已覆盖旧单页并读取"
+    if not file_exists:
+        reason = "本地单页不存在，已生成新版本并读取"
+    elif old_hash != new_hash:
+        reason = "指纹已变更，已覆盖旧单页并读取"
+    else:
+        reason = "缓存已过期，已重新查库覆盖并读取"
     return {
         "code": 200,
         "msg": reason,
@@ -71,6 +216,6 @@ def generate_or_read_page(req_id: str, output_dir: str, url_prefix: str, query_f
         "requestid": req_id,
         "hash": new_hash,
         "file": display_file,
-        "url": f"{url_prefix}/{req_id}.html",
+        "url": page_url,
         "htmlLength": len(saved_html),
     }

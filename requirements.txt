@@ -1,0 +1,5 @@
+Flask==2.3.2
+pymssql==2.4.6
+python-dotenv==1.0.1
+waitress==2.1.2
+gunicorn==23.0.0

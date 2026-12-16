@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="robots" content="noindex,nofollow" />
+<meta name="theme-color" content="#27405c" />
+<title>内部物资出门证 · 扫码核验</title>
+<style>
+  :root{
+    --ink:#13202a; --ink2:#374855; --mut:#6b7a85; --line:#e3e9ee; --bg:#f4f6f8;
+    --brand:#33506e; --brand-d:#27405c; --brand-l:#eaf0f6;
+    --ok:#17694a; --ok-bg:#e9f5ee;
+    --warn:#8a5300; --warn-bg:#fdf2dd; --warn-line:#ecd6a8;
+    --bad:#98241c; --bad-bg:#fbecea; --bad-line:#efc9c4;
+    --r:14px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.62;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased}
+  .mono{font-family:ui-monospace,"SF Mono","Cascadia Mono",Consolas,"Courier New",monospace;font-variant-numeric:tabular-nums}
+  .wrap{max-width:720px;margin:0 auto;padding:14px 14px 34px}
+
+  /* ---------- 顶部 ---------- */
+  .hero{position:relative;overflow:hidden;border-radius:18px;padding:18px 18px 16px;color:#fff;
+    background:linear-gradient(152deg,#27405c 0%,#33506e 52%,#46688a 100%);
+    box-shadow:0 10px 24px -14px rgba(39,64,92,.55)}
+  .hero::after{content:"";position:absolute;right:-56px;top:-64px;width:190px;height:190px;border-radius:50%;
+    background:radial-gradient(circle at 30% 30%,rgba(255,255,255,.20),rgba(255,255,255,0) 68%)}
+  .hero .kick{font-size:12.5px;letter-spacing:.14em;opacity:.82;display:flex;align-items:center;gap:7px}
+  .hero .kick i{width:6px;height:6px;border-radius:50%;background:#a9c6de;display:inline-block}
+  .title-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-top:8px;flex-wrap:wrap}
+  .title{font-size:21px;font-weight:700;letter-spacing:.01em;line-height:1.3;text-shadow:0 1px 0 rgba(0,0,0,.12);
+    flex:1 1 auto;min-width:0}
+  .no-line{margin-top:5px;font-size:13px;opacity:.85}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .chip{font-size:12.5px;padding:4px 10px;border-radius:8px;background:rgba(255,255,255,.14);
+    border:1px solid rgba(255,255,255,.24);white-space:nowrap}
+  .chip b{font-weight:600}
+
+  /* ---------- 状态条 ---------- */
+  .state{display:flex;gap:9px;align-items:flex-start;margin-top:12px;padding:11px 14px;border-radius:12px;
+    font-size:14px;font-weight:600;border:1px solid transparent}
+  .state .ic{flex:0 0 18px;height:18px;margin-top:2px;border-radius:50%;display:flex;align-items:center;
+    justify-content:center;font-size:11px;color:#fff;font-weight:700}
+  .state.ok{background:var(--ok-bg);color:var(--ok);border-color:#c8e5d4}
+  .state.ok .ic{background:var(--ok)}
+  .state.warn{background:var(--warn-bg);color:var(--warn);border-color:var(--warn-line)}
+  .state.warn .ic{background:var(--warn)}
+  .state.bad{background:var(--bad-bg);color:var(--bad);border-color:var(--bad-line)}
+  .state.bad .ic{background:var(--bad)}
+
+  /* ---------- 调拨去向 ---------- */
+  .route{display:flex;align-items:stretch;gap:8px;margin-top:12px;border-radius:var(--r);background:#fff;
+    border:1px solid var(--line);padding:12px 14px;box-shadow:0 3px 14px -10px rgba(16,32,27,.22)}
+  .r-node{flex:1 1 0;min-width:0}
+  .r-node .k{font-size:12px;color:var(--mut)}
+  .r-node .v{margin-top:2px;font-size:14.5px;font-weight:600;word-break:break-word}
+  .r-arrow{flex:0 0 30px;display:flex;align-items:center;justify-content:center;color:var(--brand);font-size:18px}
+
+  /* ---------- 卡片 ---------- */
+  .card{margin-top:12px;background:#fff;border:1px solid var(--line);border-radius:var(--r);overflow:hidden;
+    box-shadow:0 3px 14px -10px rgba(16,32,27,.22)}
+  .hd{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 15px;
+    border-bottom:1px solid var(--line);background:linear-gradient(180deg,#fcfdfd,#fff)}
+  .hd h3{margin:0;font-size:14.5px;font-weight:600;letter-spacing:.01em;display:flex;align-items:center;gap:8px}
+  .hd h3::before{content:"";width:3px;height:14px;border-radius:2px;background:var(--brand)}
+  .hd em{font-style:normal;font-size:12.5px;color:var(--mut);font-weight:400}
+  .body{padding:4px 15px 12px}
+
+  .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px}
+  .it{padding:9px 0;border-bottom:1px dashed #eef1f4;min-width:0}
+  .it:last-child{border-bottom:0}
+  .it .k{font-size:12.5px;color:var(--mut)}
+  .it .v{margin-top:2px;font-size:14.5px;font-weight:600;color:var(--ink);word-break:break-word}
+  .it.span2{grid-column:1/-1;border-bottom:0}
+  .it.nb{border-bottom:0}
+  .plate{display:inline-flex;align-items:center;gap:0;border-radius:7px;overflow:hidden;
+    border:1px solid #263945;background:#1d2e38;color:#fff;padding:2px 0;box-shadow:0 2px 6px -3px rgba(0,0,0,.4)}
+  .plate .p1{font-size:12px;padding:2px 6px 2px 8px;opacity:.9;border-right:1px solid rgba(255,255,255,.22)}
+  .plate .p2{font-size:14.5px;font-weight:700;letter-spacing:.11em;padding:2px 10px 2px 8px}
+
+  .quote{margin:8px 0 10px;padding:11px 13px;border-radius:10px;background:#f7f9fb;border:1px solid #e8eef2;
+    font-size:14px;color:var(--ink2);line-height:1.72;position:relative}
+  .quote::before{content:"";position:absolute;left:0;top:11px;bottom:11px;width:3px;border-radius:3px;background:#b9cdda}
+
+  /* ---------- 明细 ---------- */
+  .items{padding:0}
+  .ihead,.row{display:grid;grid-template-columns:24px minmax(0,1fr) 68px 92px;gap:8px;align-items:start}
+  .ihead{padding:8px 15px;background:#f8fafb;border-bottom:1px solid var(--line);
+    font-size:12px;font-weight:600;color:var(--mut);letter-spacing:.02em}
+  .ihead .q{text-align:right}
+  .row{padding:11px 15px;border-bottom:1px solid #f0f3f5}
+  .row:last-child{border-bottom:0}
+  .idx{height:22px;border-radius:7px;background:var(--brand-l);color:var(--brand-d);
+    font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;margin-top:1px}
+  .nm{min-width:0}
+  .nm .n{font-size:14.5px;font-weight:600;word-break:break-word}
+  .nm .s{font-size:12.5px;color:var(--mut);margin-top:1px}
+  .qty{text-align:right;white-space:nowrap}
+  .qty b{font-size:16px;font-weight:700;letter-spacing:.01em}
+  .qty span{font-size:12px;color:var(--mut);margin-left:2px}
+  .note{font-size:12.5px;color:var(--mut);word-break:break-word}
+  .sum{display:flex;justify-content:space-between;align-items:center;padding:11px 15px;background:#f8fafb;
+    border-top:1px solid var(--line);font-size:13.5px;color:var(--mut)}
+  .sum b{font-size:15px;color:var(--ink)}
+  @media (max-width:420px){
+    .ihead,.row{grid-template-columns:22px minmax(0,1fr) 50px 72px;gap:6px}
+    .ihead{padding:7px 12px}
+    .row{padding:10px 12px}
+    .qty b{font-size:15px}
+    .note,.nm .s{font-size:12px}
+  }
+
+  /* ---------- 签批 ---------- */
+  .tl{padding:6px 15px 10px}
+  .step{display:flex;gap:11px;padding:8px 0;position:relative}
+  .dot{flex:0 0 20px;height:20px;border-radius:50%;border:2px solid #c9d6df;background:#fff;margin-top:2px;
+    display:flex;align-items:center;justify-content:center;font-size:11px;color:transparent;font-weight:700}
+  .dot.done{background:var(--ok);border-color:var(--ok);color:#fff}
+  .step .txt{flex:1;min-width:0}
+  .step .n1{font-size:14px;font-weight:600}
+  .step .n2{font-size:12.5px;color:var(--mut);margin-top:1px}
+
+  /* ---------- 核验要点 ---------- */
+  .tips{padding:12px 15px 14px;font-size:13.5px;color:var(--ink2);line-height:1.8}
+  .tips ol{margin:0;padding-left:18px}
+  .tips li::marker{color:var(--brand);font-weight:700}
+
+  /* ---------- 页脚 ---------- */
+  .foot{margin-top:16px;text-align:center;font-size:12.5px;color:var(--mut);line-height:1.8}
+  .foot .tok{display:inline-block;margin-top:4px;font-size:11.5px;letter-spacing:.06em;color:#8a978f}
+  .foot .note{color:#8a978f}
+
+  .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,14px);background:#13202a;color:#fff;
+    font-size:13.5px;padding:9px 16px;border-radius:999px;opacity:0;pointer-events:none;
+    transition:opacity .18s ease,transform .18s ease;z-index:99;box-shadow:0 8px 20px -8px rgba(0,0,0,.5)}
+  .toast.on{opacity:1;transform:translate(-50%,0)}
+
+  @media (min-width:560px){
+    .title{font-size:24px}
+    .wrap{padding:18px 18px 40px}
+  }
+  @media (prefers-reduced-motion:reduce){
+    .toast{transition:none}
+  }
+  @media print{
+    body{background:#fff}
+    .hero{background:#fff;color:#000;border:1px solid #999;box-shadow:none}
+    .hero::after{display:none}
+    .chip{background:#fff;color:#000;border-color:#999}
+    .card,.route{box-shadow:none;border-color:#bbb}
+    .toast{display:none}
+  }
+</style>
+</head>
+<body>
+<div class="wrap" id="app"></div>
+<div class="toast" id="toast">已复制流程编号</div>
+
+<!-- 数据岛：服务端快照只会把 JSON 塞进这里，绝不拼 HTML，防存储型 XSS -->
+<script type="application/json" id="doc-data">null</script>
+
+<script>
+(function () {
+  'use strict';
+
+  function readDoc() {
+    var el = document.getElementById('doc-data');
+    var txt = el ? (el.textContent || '').trim() : '';
+    if (txt && txt !== 'null') {
+      try {
+        var o = JSON.parse(txt);
+        if (o && typeof o === 'object') return o;
+      } catch (e) { /* 落到下面 */ }
+    }
+    return {};
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  /* -------- 车牌号牌样式（不像车牌的值就按普通文字显示） -------- */
+  function plateHtml(v) {
+    var p = String(v).trim();
+    var prov = /^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领]/;
+    if (p.length < 7 || !prov.test(p)) return esc(p);
+    return '<span class="plate"><span class="p1">' + esc(p.charAt(0)) + '</span>'
+      + '<span class="p2 mono">' + esc(p.slice(1)) + '</span></span>';
+  }
+
+  /* -------- 状态判定 -------- */
+  function judge(doc) {
+    /* 已核验优先：同一单据不得二次出门，这一条不受流程状态影响 */
+    if (doc.status === '已核验') {
+      var who = doc.verify && doc.verify.who ? '（' + doc.verify.who + '）' : '';
+      return { c: 'bad', ic: '✓', t: '已核验放行' + who + '，同一单据不得二次出门' };
+    }
+    if (doc.statusLevel === 'bad') {
+      return { c: 'bad', ic: '×', t: (doc.status || '单据无效') + '，禁止放行。如遇此单请留置并联系开具部门' };
+    }
+    if (doc.statusLevel === 'warn') {
+      return { c: 'warn', ic: '!', t: (doc.status || '流程未完成') + '，请确认审批归档后再放行' };
+    }
+    return { c: 'ok', ic: '✓', t: '单据有效，可核对物资与车辆后放行' };
+  }
+
+  function render(doc) {
+    var st = judge(doc);
+    var h = [];
+
+    /* ---------- 顶部 ---------- */
+    var no = doc.no || ('NO-' + (doc.requestid || ''));
+    h.push('<div class="hero">'
+      + '<div class="kick"><i></i>' + esc(doc.typeName || '内部物资出门证') + ' · 扫码核验</div>'
+      + '<div class="title-row"><div class="title mono no-line">' + esc(no) + '</div></div>');
+
+    var chips = [];
+    if (doc.sqrq) chips.push('申请 ' + esc(doc.sqrq));
+    if (doc.items && doc.items.length) chips.push('物资 ' + doc.items.length + ' 项');
+    if (chips.length) {
+      h.push('<div class="chips">');
+      chips.forEach(function (c) { h.push('<div class="chip">' + c + '</div>'); });
+      h.push('</div>');
+    }
+    h.push('</div>');
+
+    /* ---------- 状态条 ---------- */
+    h.push('<div class="state ' + st.c + '"><div class="ic">' + esc(st.ic) + '</div><div>' + esc(st.t) + '</div></div>');
+
+    /* ---------- 调拨去向：只写单位 ---------- */
+    if (doc.sqdw || doc.recvUnit) {
+      h.push('<div class="route">'
+        + '<div class="r-node"><div class="k">申请单位</div><div class="v">' + esc(doc.sqdw || '—') + '</div></div>'
+        + '<div class="r-arrow">→</div>'
+        + '<div class="r-node"><div class="k">接收单位</div><div class="v">' + esc(doc.recvUnit || '—') + '</div></div>'
+        + '</div>');
+    }
+
+    /* ---------- 单据信息（左右成对：申请 | 接收） ---------- */
+    var kv = [];
+    function it(k, v, span2) {
+      kv.push('<div class="it' + (span2 ? ' span2' : '') + '"><div class="k">' + esc(k) + '</div>'
+        + '<div class="v">' + v + '</div></div>');
+    }
+    /* 成对行：左申请、右接收。两侧都没值就不占行，避免出现整行「— / —」 */
+    function pair(k1, v1, k2, v2, cls) {
+      if (!v1 && !v2) return;
+      var c = cls ? ' ' + cls : '';
+      kv.push('<div class="it' + c + '"><div class="k">' + esc(k1) + '</div><div class="v">' + (v1 || '—') + '</div></div>'
+        + '<div class="it' + c + '"><div class="k">' + esc(k2) + '</div><div class="v">' + (v2 || '—') + '</div></div>');
+    }
+    pair('申请部门', doc.sqbm ? esc(doc.sqbm) : '', '接收部门', doc.recvDept ? esc(doc.recvDept) : '');
+    pair('经办人', doc.sqr ? esc(doc.sqr) : '', '接收人', doc.recvPerson ? esc(doc.recvPerson) : '');
+    pair('申请日期', doc.sqrq ? '<span class="mono">' + esc(doc.sqrq) + '</span>' : '', '车牌号码',
+      doc.plate ? plateHtml(doc.plate) : '', 'nb');
+    if (doc.bz) it('备注', esc(doc.bz), true);
+    if (kv.length) {
+      h.push('<div class="card"><div class="hd"><h3>单据信息</h3><em>表单定格</em></div>'
+        + '<div class="body"><div class="grid2">' + kv.join('') + '</div></div></div>');
+    }
+
+    /* ---------- 出厂理由 ---------- */
+    if (doc.reason) {
+      h.push('<div class="card"><div class="hd"><h3>出厂理由</h3></div>'
+        + '<div class="body"><div class="quote">' + esc(doc.reason) + '</div></div></div>');
+    }
+
+    /* ---------- 调拨明细 ---------- */
+    if (doc.items && doc.items.length) {
+      h.push('<div class="card"><div class="hd"><h3>物资调拨明细</h3><em>' + doc.items.length + ' 项</em></div>'
+        + '<div class="items">'
+        + '<div class="ihead"><div>序</div><div>物资名称及规格</div>'
+        + '<div class="q">数量</div><div>备注</div></div>');
+      doc.items.forEach(function (x, i) {
+        var nm = esc(x.name || '');
+        var sub = x.spec ? esc(x.spec) : '';
+        h.push('<div class="row"><div class="idx">' + (x.no || i + 1) + '</div>'
+          + '<div class="nm"><div class="n">' + nm + '</div>'
+          + (sub ? '<div class="s">' + sub + '</div>' : '') + '</div>'
+          + '<div class="qty"><b class="mono">' + esc(x.qty == null ? '—' : x.qty) + '</b>'
+          + (x.unit ? '<span>' + esc(x.unit) + '</span>' : '') + '</div>'
+          + '<div class="note">' + esc(x.note || '') + '</div></div>');
+      });
+      h.push('</div><div class="sum"><span>合计品类</span><b>' + doc.items.length + ' 项 / 随车出门</b></div></div>');
+    }
+
+    /* ---------- 流程审批节点 ---------- */
+    var ap = doc.flowLogs || [];
+    h.push('<div class="card"><div class="hd"><h3>流程审批节点</h3><em>' + (ap.length ? ap.length + ' 个节点' : '') + '</em></div>'
+      + '<div class="tl">');
+    if (ap.length) {
+      ap.forEach(function (a) {
+        var txt = esc(a.node || '') + '　' + esc(a.actor || '')
+          + (a.action ? ' · ' + esc(a.action) : '');
+        h.push('<div class="step"><div class="dot' + (a.state === 'pending' ? '' : ' done') + '">✓</div>'
+          + '<div class="txt"><div class="n1">' + txt + '</div>'
+          + '<div class="n2 mono">' + esc(a.time || '') + (a.remark ? ' · ' + esc(a.remark) : '') + '</div></div></div>');
+      });
+    } else {
+      h.push('<div class="step"><div class="dot"></div><div class="txt"><div class="n1">审批记录未同步</div>'
+        + '<div class="n2">以纸质单据签字为准</div></div></div>');
+    }
+    h.push('</div></div>');
+
+    /* ---------- 门卫核验要点 ---------- */
+    h.push('<div class="card"><div class="hd"><h3>门卫核验要点</h3></div><div class="tips"><ol>'
+      + '<li>核对<b>车牌号码</b>与本页一致，载货与明细相符。</li>'
+      + '<li>逐项清点<b>物资名称及规格</b>与数量，与调拨明细逐条对上。</li>'
+      + '<li>确认<b>申请单位 → 接收单位</b>去向正确，单据信息里申请部门/经办人与接收部门/接收人一一对应，审批节点齐全。</li>'
+      + '<li>记录实际出门时间，同一单据不得重复放行。</li>'
+      + '</ol></div></div>');
+
+    /* ---------- 页脚 ---------- */
+    h.push('<div class="foot">本页为电子核验页 · 生成于 <span class="mono">' + esc(doc.snapshotAt || '') + '</span><br>'
+      + '<span class="note">签字与印章以纸质单据为准，如有涂改以 OA 流程记录为最终依据</span><br>'
+      + '<span class="tok mono">核验码 ' + esc((doc.token || '').slice(0, 12)) + '</span></div>');
+
+    document.getElementById('app').innerHTML = h.join('');
+    document.title = '内部物资出门证 ' + no + ' · 扫码核验';
+    bind();
+  }
+
+  /* -------- 点编号复制 -------- */
+  function bind() {
+    var tap = document.querySelector('.no-line');
+    if (!tap) return;
+    tap.style.cursor = 'pointer';
+    tap.addEventListener('click', function () {
+      var txt = (tap.textContent || '').replace(/[^A-Za-z0-9\-]/g, '');
+      var done = function () {
+        var t = document.getElementById('toast');
+        if (!t) return;
+        t.textContent = '已复制 ' + txt;
+        t.classList.add('on');
+        clearTimeout(t._tm);
+        t._tm = setTimeout(function () { t.classList.remove('on'); }, 1600);
+      };
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(done, done);
+        } else {
+          var ta = document.createElement('textarea');
+          ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select();
+          document.execCommand('copy'); document.body.removeChild(ta); done();
+        }
+      } catch (e) { done(); }
+    });
+  }
+
+  render(readDoc());
+})();
+</script>
+</body>
+</html>

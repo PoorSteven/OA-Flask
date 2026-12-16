@@ -18,6 +18,7 @@ logs/
 # 大文件 / 安装包
 python-*.exe
 *.exe
+*.zip
 
 # WorkBuddy 本地数据与记忆
 .workbuddy/
