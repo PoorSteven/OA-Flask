@@ -1,6 +1,6 @@
 # 出入厂单据核验 API · 架构与使用手册
 
-> 适用版本：本仓库当前代码（2026-12）。覆盖 719 / 720 / 724 三类单据。
+> 适用版本：本仓库当前代码（2026-12）。覆盖 719 / 720 / 724 / 726 四类单据（726 为毕业演示用测试流程）。
 > 本文与代码同步维护 —— 改了架构就改这里，别让它变成传说。
 
 ---
@@ -28,7 +28,7 @@
 
 1. **查库** —— 按 `requestid`（流程实例 ID）从 SQL Server 拉出主表、物资明细、审批流转记录。
 2. **渲染** —— 读 `templates/*.html`，把数据以 JSON 形式注入页面里的一个数据岛，输出自包含单文件 H5（内联 CSS + 内联 JS，零外部依赖，断网也能看）。
-3. **落盘** —— 写到 `data/www/spa/H5/{exit|temp-exit|internal-exit}/{requestid}.html`，返回单页地址。
+3. **落盘** —— 写到 `data/www/spa/H5/{exit|temp-exit|internal-exit|test-exit}/{requestid}.html`，返回单页地址。
 
 **本服务不生成二维码。** 二维码是泛微 OA 自带的二维码控件画的，OA 只在归档节点调一次 build 接口、把返回的 `url` 存进表单字段，二维码控件引用那个字段。所以：
 
@@ -43,8 +43,9 @@
 | 出门证 | 719 | `formtable_main_719` | `formtable_main_719_dt1` | `H5/exit` | `/spa/H5/exit` |
 | 物资临时出厂凭单 | 720 | `formtable_main_720` | `formtable_main_720_dt1` | `H5/temp-exit` | `/spa/H5/temp-exit` |
 | 内部物资出门证 | 724 | `formtable_main_724` | `formtable_main_724_dt1` | `H5/internal-exit` | `/spa/H5/internal-exit` |
+| 物资出门线上审批(测试) | 726 | `formtable_main_726` | `formtable_main_726_dt1` | `H5/test-exit` | `/spa/H5/test-exit` |
 
-**它不是电子签章，不承担法律效力。** 三个模板底部都固定写明"签字与印章仍以纸质单据为准"。
+**它不是电子签章，不承担法律效力。** 各模板底部都固定写明"签字与印章仍以纸质单据为准"。
 
 > 本服务只做单据核验这一件事。早期试验过的 `/api/ai-detect`（AI 图片取证）已下线删除，不要再引用。
 
@@ -64,8 +65,8 @@ OA-Flask/
 ├── logger_admin.py            jsonl 访问日志读写与聚合（含 trace_id）；后台页面在 console_admin
 ├── auth_admin.py              后台登录中心：统一登录/登出/改 Token/登录审计（/admin/login）
 ├── console_admin.py           统一后台 /admin/login 渲染（登录卡 + 大盘/服务目录/日志审计/系统设置）与只读聚合
-├── probe.py                   健康探针：数据库 + 三个流程跑真实查询，结果落盘 health.json
-├── selftest.py                196 项逻辑自检，不连库，含健康端点/追踪断言
+├── probe.py                   健康探针：数据库 + 四个流程跑真实查询，结果落盘 health.json
+├── selftest.py                562 项逻辑自检，不连库，含健康端点/追踪断言
 ├── db_check.py                数据库连通性诊断，把错误码翻译成处置步骤
 ├── requirements.txt           5 个依赖
 ├── .env.example               环境变量模板 + OA 对接说明
@@ -79,11 +80,13 @@ OA-Flask/
 │   ├── exit_719.py            719 查库 + 组装
 │   ├── temp_exit_720.py       720 查库 + 组装
 │   ├── internal_exit_724.py   724 查库 + 组装
+│   ├── test_exit_726.py       726 查库 + 组装（字段同 719，使用独立测试版模板）
 │
-├── templates/                 ★ 三个 H5 版式，HTML 全部在这里
+├── templates/                 ★ 四个 H5 版式，HTML 全部在这里
 │   ├── exit_719.html
 │   ├── temp_exit_720.html
-│   └── internal_exit.html
+│   ├── internal_exit.html
+│   └── test_exit_726.html     726 测试版（带测试版徽章、演示参数、OA 流程态拦截）
 │
 ├── data/www/spa/H5/           产物落盘。运行时自动创建，不入 git
 ├── logs/api_access.jsonl      访问日志。运行时自动创建，不入 git
@@ -107,7 +110,7 @@ OA-Flask/
 
 ```
   泛微 OA 归档节点（Java / Groovy）
-        │  POST /api/{exit|temp-exit|internal-exit}-permit/build-by-req
+        │  POST /api/{exit|temp-exit|internal-exit|test-exit}-permit/build-by-req
         │  {"requestid": "353228"}
         ▼
 ┌──────────────────────────────────────────────────────────┐
@@ -127,11 +130,11 @@ OA-Flask/
 │ 调度层   services/common.py :: generate_or_read_page()    │
 │   缓存新鲜度判定 → 查库 → 算指纹 → 渲染 → 原子写         │
 └───────────────────────────┬──────────────────────────────┘
-                            │ query_fn / render_fn（由路由传入，三个流程各一套）
-              ┌─────────────┼─────────────┐
-              ▼             ▼             ▼
-        exit_719.py   temp_exit_720.py  internal_exit_724.py
-        查库+组装      查库+组装          查库+组装
+                            │ query_fn / render_fn（由路由传入，各流程各一套，注册表见 flows.py）
+           ┌──────────────┼──────────────┬──────────────┐
+           ▼              ▼              ▼              ▼
+   exit_719.py    temp_exit_720.py  internal_exit_724.py  test_exit_726.py
+    查库+组装        查库+组装          查库+组装            查库+组装
               └─────────────┼─────────────┘
                             ▼
 ┌──────────────────────────────────────────────────────────┐
@@ -148,12 +151,12 @@ OA-Flask/
 
 | 决策 | 理由 |
 |---|---|
-| `handle_build_route()` 接受 `query_fn` / `render_fn` 参数 | 三个流程的接口行为（鉴权、参数校验、日志、错误码）完全相同，只有数据源和模板不同。写成参数注入，就不需要在路由里复制三份 60 行代码。 |
+| `handle_build_route()` 接受 `query_fn` / `render_fn` 参数 | 各流程的接口行为（鉴权、参数校验、日志、错误码）完全相同，只有数据源和模板不同。路由由 `flows.FLOWS` 注册表循环生成，新增流程只加一行注册 + 一个 service。 |
 | 缓存/原子写/签名全在 `common.py` | 这三件事与业务无关，任何流程都该有同样行为。放在一处，加第四个单据时白拿。 |
 | HTML 外置到 `templates/` | 改样式不该动 Python，也不该重启。模板每次生成时现读，磁盘上改完下一次请求即生效。 |
-| 三个 service 结构一致 | 每个都是「连库 → 查主表（查不到抛 `LookupError`）→ 查明细 → 查流转 → 平铺组装 dict」。看会一个就看会三个。 |
+| 四个 service 结构一致 | 每个都是「连库 → 查主表（查不到抛 `LookupError`）→ 查明细 → 查流转 → 平铺组装 dict」。看会一个就看会全部（726 字段同 719，仅换表名）。 |
 
-### 3.3 三个 service 的形态（一致性示例）
+### 3.3 各 service 的形态（一致性示例，以 720 为例）
 
 ```python
 TEMPLATE_FILE = os.path.join(BASE_DIR, "templates", "temp_exit_720.html")
@@ -301,20 +304,20 @@ def text(val) -> str:
 
 ## 6. 接口清单
 
-### 6.1 三个 build 接口
+### 6.1 四个 build 接口
 
-三者行为完全一致，仅数据源与输出目录不同。均接受 `POST`、`GET`（参数走 query string）、`OPTIONS`。
+四者行为完全一致，仅数据源与输出目录不同。均接受 `POST`、`GET`（参数走 query string）、`OPTIONS`。
 
-| | 719 出门证 | 720 临时出厂凭单 | 724 内部物资出门证 |
-|---|---|---|---|
-| 路径 | `/api/exit-permit/build-by-req` | `/api/temp-exit-permit/build-by-req` | `/api/internal-exit-permit/build-by-req` |
-| 主表 | `formtable_main_719` | `formtable_main_720` | `formtable_main_724` |
-| 明细表 | `formtable_main_719_dt1` | `formtable_main_720_dt1` | `formtable_main_724_dt1` |
-| 输出目录 | `H5/exit/` | `H5/temp-exit/` | `H5/internal-exit/` |
-| 页 URL | `/spa/H5/exit/{id}.html` | `/spa/H5/temp-exit/{id}.html` | `/spa/H5/internal-exit/{id}.html` |
+| | 719 出门证 | 720 临时出厂凭单 | 724 内部物资出门证 | 726 测试流程 |
+|---|---|---|---|---|
+| 路径 | `/api/exit-permit/build-by-req` | `/api/temp-exit-permit/build-by-req` | `/api/internal-exit-permit/build-by-req` | `/api/test-exit-permit/build-by-req` |
+| 主表 | `formtable_main_719` | `formtable_main_720` | `formtable_main_724` | `formtable_main_726` |
+| 明细表 | `formtable_main_719_dt1` | `formtable_main_720_dt1` | `formtable_main_724_dt1` | `formtable_main_726_dt1` |
+| 输出目录 | `H5/exit/` | `H5/temp-exit/` | `H5/internal-exit/` | `H5/test-exit/` |
+| 页 URL | `/spa/H5/exit/{id}.html` | `/spa/H5/temp-exit/{id}.html` | `/spa/H5/internal-exit/{id}.html` | `/spa/H5/test-exit/{id}.html` |
 
 > **二维码由泛微 OA 的二维码控件绘制，OA 侧是自己拼 `域名 + /spa/H5/{目录}/{单号}.html` 得到地址的，不会带上 `?s=`。** 因此 `EXIT_H5_HMAC_SECRET` 必须留空 —— 一旦填了密钥，`GET /spa/...` 会强制要求签名，**全部扫码 403**。启动时若检测到密钥非空，stderr 会打警告。
-| 模板 | `exit_719.html` | `temp_exit_720.html` | `internal_exit.html` |
+| 模板 | `exit_719.html` | `temp_exit_720.html` | `internal_exit.html` | `test_exit_726.html` |
 
 **请求**
 
@@ -406,7 +409,7 @@ url  = /spa/H5/{dir}/{requestid}.html?e={exp}&s={sig}  # TTL>0
 - **判定 fail-closed**：首次部署还没有任何一轮探针结果时返回 503，运维跑一次 `python probe.py`（或打开 `/admin/login?tab=logs&probe=1` 强制复测）后转绿。若用 cron 每小时跑 `probe.py`，缓存自然保持新鲜。
 - 响应带 `checked_at`、`db_ok`、`apis` 分流程布尔值，负载均衡摘流前能一眼看出是哪个流程挂了，不用再去翻后台页。
 
-健康探针本身见 `probe.py`（跑三个 service 的真实查询函数，判据是接口能不能出数据，不是另写一套 SQL）。
+健康探针本身见 `probe.py`（跑四个 service 的真实查询函数，判据是接口能不能出数据，不是另写一套 SQL）。
 
 ---
 
@@ -480,6 +483,8 @@ GRANT SELECT ON dbo.formtable_main_720     TO oaflask;
 GRANT SELECT ON dbo.formtable_main_720_dt1 TO oaflask;
 GRANT SELECT ON dbo.formtable_main_724     TO oaflask;
 GRANT SELECT ON dbo.formtable_main_724_dt1 TO oaflask;
+GRANT SELECT ON dbo.formtable_main_726     TO oaflask;
+GRANT SELECT ON dbo.formtable_main_726_dt1 TO oaflask;
 GRANT SELECT ON dbo.workflow_requestbase   TO oaflask;
 GRANT SELECT ON dbo.workflow_requestlog    TO oaflask;
 GRANT SELECT ON dbo.workflow_nodebase      TO oaflask;
@@ -492,7 +497,7 @@ GRANT SELECT ON dbo.hrmsubcompany          TO oaflask;
 GO
 ```
 
-**新增第四个单据流程时，必须同步补 `GRANT SELECT`**。漏了会得到 `DbError("724.main")` → 503，日志里 SQL Server 报 `SELECT permission denied` —— 这个错是权限问题，不是密码问题，别去改 `.env`。
+**新增单据流程时，必须同步补该表的 `GRANT SELECT`**。漏了会得到 `DbError("<tag>.main")` → 503，日志里 SQL Server 报 `SELECT permission denied` —— 这个错是权限问题，不是密码问题，别去改 `.env`。
 
 改完账号先跑 `python db_check.py`，它会登录后实测 `workflow_requestbase` 和 `hrmresource` 两张表（其余表由接口调用时暴露）。
 
@@ -502,7 +507,7 @@ GO
 
 ### 8.1 公共骨架
 
-三个 `query_doc_bundle_*` 返回同一套骨架，只有业务字段随流程不同。模板只认这些键。
+四个 `query_doc_bundle_*` 返回同一套骨架，只有业务字段随流程不同。模板只认这些键。
 
 **入参**：签名是 `query_doc_bundle_*(requestid)`，内部第一行就是 `req_id = int(requestid)`。传 `str`/`int` 都行，传 `None`、`"abc"`、`"1 OR 1=1"` 会直接抛 `ValueError`（在路由层已被 `is_valid_request_id()` 挡掉，到不了这里）。返回值里的 `requestid` 仍然是**字符串**，因为 OA 侧按字符串处理。
 
@@ -524,7 +529,7 @@ GO
 
 | 流程 | 额外键 |
 |---|---|
-| 719 | `plateNo`、`applyDate`、`fields[]`（10 项中文键值对：流程编号/申请单位/申请部门/申请人/申请日期/客户名称/物资出厂理由/销售合同号/车牌号码/备注） |
+| 719 / 726 | `plateNo`、`applyDate`、`fields[]`（10 项中文键值对：流程编号/申请单位/申请部门/申请人/申请日期/客户名称/物资出厂理由/销售合同号/车牌号码/备注） |
 | 720 | `cclx`（出厂类型，下拉已翻译）、`sqdw`、`sqbm`、`sqr`、`sqrq`、`yjfcsj`（预计出厂时间）、`plate`、`bz`、`reason` |
 | 724 | `sqdw`、`sqbm`、`sqr`、`sqrq`、`plate`、`recvUnit`（接收单位）、`reason`、`bz` |
 
@@ -534,7 +539,7 @@ GO
 
 | 流程 | 键 | 来源字段 |
 |---|---|---|
-| 719 | `no, name, spec, unit, qty, price, amount, remark` | `wzmc, ggxh, dw, sl, djy, jey, bz` |
+| 719 / 726 | `no, name, spec, unit, qty, price, amount, remark` | `wzmc, ggxh, dw, sl, djy, jey, bz` |
 | 720 | `no, name, unit, qty, note` | `wzmcjgg, dw, sl, bz` |
 | 724 | `no, name, qty, note` | `wzmcjgg, sl, bz` |
 
@@ -588,7 +593,7 @@ GO
 
 | 表 | 用途 |
 |---|---|
-| `formtable_main_{719,720,724}` + `_dt1` | 单据主表 / 物资明细 |
+| `formtable_main_{719,720,724,726}` + `_dt1` | 单据主表 / 物资明细 |
 | `workflow_requestbase` | 流程态（`currentnodetype`、`deleted`） |
 | `workflow_requestlog` | 审批流转记录 |
 | `workflow_nodebase` | 节点名称 |
@@ -598,7 +603,7 @@ GO
 
 所有 SQL 参数化 `%s`，表名/字段名为常量，无字符串拼接。
 
-这 15 张表就是只读账号需要 `GRANT SELECT` 的全部范围（清单见 7.1）。新增流程时这里是第一处要改的地方 —— 少一张表的权限，接口一上线就是 503。
+这 17 张表就是只读账号需要 `GRANT SELECT` 的全部范围（清单见 7.1）。新增流程时这里是第一处要改的地方 —— 少一张表的权限，接口一上线就是 503。
 
 ---
 
@@ -606,7 +611,7 @@ GO
 
 ### 9.1 唯一占位
 
-三个模板里都有一行**字面完全一致**的占位：
+四个模板里都有一行**字面完全一致**的占位：
 
 ```html
 <script type="application/json" id="doc-data">null</script>
@@ -631,7 +636,7 @@ GO
 
 ### 9.3 前端读取方式
 
-三个模板都有同一个函数：
+四个模板都有同一个函数：
 
 ```js
 function readDoc() {
@@ -648,7 +653,7 @@ function readDoc() {
 |---|---|---|
 | 样式 / 文案 / 布局 | `templates/*.html` | 不用。模板每次生成现读 |
 | 加/改字段 | `services/<流程>.py` 的 `query_doc_bundle_*` + 模板里的渲染函数 | 要（Python 变了） |
-| 数据岛占位 | 别动。三个模板必须是同一字面值 | — |
+| 数据岛占位 | 别动。各模板必须是同一字面值 | — |
 
 **改完必须清旧页**，否则 TTL 内返回的还是旧 HTML：
 
@@ -671,7 +676,7 @@ rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html
 | 请求体炸弹 | `MAX_CONTENT_LENGTH` = 32MB | 不加这行，`get_data()` 会把整个 body 读进内存。超限 413(JSON) |
 | 路径穿越 | `requestid` 白名单（纯数字 ≤18 位 ≤ int 上限）；`/spa` 白名单正则 | 双层独立校验 |
 | 参数类型混淆 | `is_valid_request_id()` 拒绝非 str（含 `None`、`int`），再 `int()` 转换 | 挡在 SQL 之前，异常不进数据库 |
-| 数据库权限 | 只读账号，仅 15 张表 `SELECT` | 见 7.1。无写权限，改不出数据 |
+| 数据库权限 | 只读账号，仅 17 张表 `SELECT` | 见 7.1。无写权限，改不出数据 |
 | H5 链接泄露 | 默认无签名，知道 URL 即可看 | 纯内网接受。校验代码保留，OA 改为原样存 url 后可启用 |
 | H5 浏览器缓存 | `no-store, must-revalidate` | 单据可能作废，不能让手机缓存 |
 | CORS | 白名单精确匹配，默认 `http://192.168.70.66` | 未命中的 Origin 不输出头，并打日志提示 |
@@ -757,8 +762,8 @@ stderr 用的是统一格式 `%(asctime)s %(levelname)-7s %(name)s - %(message)s
 | stage 取值 | 对应查询 |
 |---|---|
 | `connect` | `get_db_connection()` 建立连接 |
-| `719.main` / `720.main` / `724.main` | 主表 `formtable_main_main_*` |
-| `719.detail` / `720.detail` / `724.detail` | 明细表 `_dt1` |
+| `719.main` / `720.main` / `724.main` / `726.main` | 主表 `formtable_main_<tag>` |
+| `719.detail` / `720.detail` / `724.detail` / `726.detail` | 明细表 `_dt1` |
 | `flow.status` | `db.query_flow_status()` → `workflow_requestbase` |
 | `flow.logs` | `db.query_flow_logs()` → `workflow_requestlog` + `workflow_nodebase` |
 
@@ -865,4 +870,4 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 | 无队列、无重试 | build 失败就是失败，由 OA 侧决定是否重试 |
 | 日志页签只见最近 200 条 | `deque(maxlen=limit*4)` 只扫文件尾部，历史请 grep jsonl |
 | 产物无自动清理 | `data/www/spa/` 会累积历史单页（单页约 12–17KB，10 万张约 1.5GB）。按业务量定期归档 |
-| 加第四个单据 | 补一个 `templates/xxx.html`（含数据岛占位）+ 一个 `services/xxx.py`（照抄 724，改表名与字段）+ 路由里加 5 行。不要试图抽象成配置驱动的通用引擎 —— 三个流程的字段差异已经证明，硬抽象比复制更难改 |
+| 加新单据 | 补一个 `templates/xxx.html`（含数据岛占位）+ 一个 `services/xxx.py`（照抄 724，改表名与字段）+ `flows.py` 加一行 `FlowDefinition` + `config.py` 输出目录常量。不要试图抽象成配置驱动的通用引擎 —— 各流程的字段差异已经证明，硬抽象比复制更难改 |

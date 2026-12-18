@@ -9,7 +9,7 @@
 | # | 需求（功能/非功能） | 设计决策 | 代码落点 | 验证方式 |
 |---|---|---|---|---|
 | R1 | OA 归档节点自动生成核验页，二维码由 OA 控件绘制 | 服务只返回落盘后的页面 URL，落盘先于响应 | `services/common.py::generate_or_read_page` + `_atomic_write`；`routes/permit_api.py::handle_build_route` | selftest [3] 原子写断言；[11.7] 上线自检脚本 |
-| R2 | 719/720/724 三流程行为一致、可扩展 | 公共流程参数注入（query_fn/render_fn），三 service 形态一致 | `routes/permit_api.py::handle_build_route`；`services/exit_719.py` 等 | selftest [6b] 模板数据岛与 service 无 HTML 检查 |
+| R2 | 719/720/724/726 各流程行为一致、可扩展 | 注册表 `flows.FLOWS` 驱动路由生成，公共参数注入（query_fn/render_fn），各 service 形态一致 | `routes/permit_api.py::handle_build_route`；`services/exit_719.py` 等 | selftest [6b] 模板数据岛与 service 无 HTML 检查 |
 | R3 | 单号参数在进 SQL 前被拦（防注入/防全表扫） | 纯数字/≤18 位/≤2^31-1 白名单 + int 直比走索引 | `routes/permit_api.py::is_valid_request_id`；各 service `int(requestid)` | selftest [4] 取参兼容与校验 |
 | R4 | 错误可分级重试（404 不重试、503 可重试） | HTTP 码分级 + `DbError.stage` 定位出错步骤 + 错误码翻译 | `db.py::DbError`；`db_check.py::ERROR_HINTS`；`permit_api.handle_build_route` | selftest [10][11] 错误码提取与 503 翻译 |
 | R5 | 页面被篡改/链接被挪用不可行 | HMAC 签名（默认关，OA 自拼路径时开启会全站 403 的取舍已在手册写明） | `services/common.py::sign_page/verify_page_token` | selftest [1][1b][2] 签名/过期/TTL=0 |

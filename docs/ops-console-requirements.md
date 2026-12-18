@@ -118,7 +118,7 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 **现状问题**：探针只存最新一次结果，无法知道「连续失败几次」「之前是否已提醒过」。
 
 **功能描述**
-1. 告警对象以服务为粒度：`db` + 三个 API（719/720/724，来自 `flows.py` 注册表自动生成）。
+1. 告警对象以服务为粒度：`db` + 各已注册 API（当前 719/720/724/726，来自 `flows.py` 注册表自动生成）。
 2. 触发/恢复规则：
    - 连续失败 ≥ `EXIT_ALERT_FAIL_THRESHOLD`（默认 2）→ 触发告警，推 OA 消息；
    - 已告警状态下连续成功 ≥ `EXIT_ALERT_RECOVER_THRESHOLD`（默认 2）→ 发送恢复通知；
@@ -147,7 +147,7 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 - 状态文件与 jsonl 在 `logs/` 下生成、可读、JSON 合法。
 - 后台告警页 200 渲染，未启用通道时给出引导文案而非报错。
 - 告警发送异常（桩返回 500）时探针仍正常退出、`health.json` 仍正常更新。
-- 已实现补充：`db` 检查失败时 `_service_results` 只保留 `db` 一条，不再对 719/720/724 重复发 trigger；后台所有 POST 写路由经蓝图级 `before_request` 做同源校验（Origin/Referer 主机名与请求自身不匹配即 403，两者都缺时按原约定放行）。
+- 已实现补充：`db` 检查失败时 `_service_results` 只保留 `db` 一条，不再对各流程重复发 trigger；后台所有 POST 写路由经蓝图级 `before_request` 做同源校验（Origin/Referer 主机名与请求自身不匹配即 403，两者都缺时按原约定放行）。
 
 ---
 
@@ -388,7 +388,7 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 **现状问题**：R-13/R-14/R-15 引入可编辑配置（巡检计划、巡检项明细、消息模板、宿主机告警开关），需要统一的存储、校验、审计与恢复手段，避免散落多个文件。
 
 **功能描述**
-1. 新增 `console_config.py`：读写 `logs/console_config.json`（JSON，`schema_version:1`），结构分区：`patrol`（count/times/host_alert_enabled）、`services`（四个键 `db/719/720/724` 的明细）、`templates`（5 个模板正文）。
+1. 新增 `console_config.py`：读写 `logs/console_config.json`（JSON，`schema_version:1`），结构分区：`patrol`（count/times/host_alert_enabled）、`services`（`db` + 注册表各流程 tag，当前 `db/719/720/724/726` 的明细）、`templates`（5 个模板正文）。
 2. **写入**：仅允许白名单键与类型；写入用「临时文件 + `os.replace`」原子写（与 `alert_state.json` 同法）；进程内锁 `threading.Lock` 防并发写；每次成功保存保留上一版本为 `logs/console_config.bak`，支持「恢复上一版本」（P2 可只保留恢复默认）。
 3. **读取**：按 mtime 进程内缓存，文件缺失/坏 JSON/字段非法逐字段回落默认值并在页面提示「部分配置已回落默认」；读取失败绝不抛出到请求或探针主链路。
 4. **接口**：`load_config()`、`save_section(section, data, operator, ip)`（校验 + 写 + 审计）、`default_config()`、`export_config()`（剔除无关注释类字段，可直接 JSON 下载）、`import_config(text)`（校验 schema_version 与全部字段，任一非法整体拒绝不落盘）、`reset_section(section)`。

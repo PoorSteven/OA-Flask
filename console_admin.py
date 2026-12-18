@@ -1822,7 +1822,7 @@ def _svc_readonly_info(key: str) -> str:
 
 
 def _render_patrol(msg: str = "", msg_kind: str = "err") -> str:
-    """R-13 巡检配置中心：每日巡检次数/时间点 + db/719/720/724 明细可编辑 + 导入导出/恢复默认。"""
+    """R-13 巡检配置中心：每日巡检次数/时间点 + db 与各流程巡检项明细可编辑（顺序取自 flows 注册表） + 导入导出/恢复默认。"""
     import console_config as _cc
     import probe as _probe
 
@@ -1889,7 +1889,7 @@ def _render_patrol(msg: str = "", msg_kind: str = "err") -> str:
     <form method="post" action="/admin/alerts/patrol/reset" style="display:inline;margin:0">
       <input type="hidden" name="section" value="services" />
       <button type="submit" style="background:var(--surface);color:var(--tx2);border:1px solid var(--line)"
-        onclick="return confirm('恢复四项巡检项明细为默认（全部启用、阈值 3000）？');">恢复巡检项默认</button>
+        onclick="return confirm('恢复全部巡检项明细为默认（全部启用、阈值 3000）？');">恢复巡检项默认</button>
     </form>
   </div>
   <form method="post" action="/admin/alerts/patrol/import" style="margin-top:12px">
@@ -2067,7 +2067,8 @@ def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
 
     opts_svc = "".join(
         f'<option value="{escape(s)}"{" selected" if s == svc else ""}>{escape(label)}</option>'
-        for s, label in (("", "全部服务"), ("db", "数据库"), ("719", "出门证"), ("720", "临时出门证"), ("724", "内部物资出门证")))
+        for s, label in (("", "全部服务"), ("db", "数据库")) + tuple((f.tag, f.name) for f in FLOWS)
+        + (("server", "宿主机"),))
     opts_ev = "".join(
         f'<option value="{escape(k)}"{" selected" if k == ev else ""}>{escape(v)}</option>'
         for k, v in (("", "全部事件"),) + tuple((k, _ALERT_EVENT_LABEL[k]) for k in notify.EVENTS))
@@ -2341,7 +2342,7 @@ def admin_patrol_reset():
     if section not in ("patrol", "services"):
         return _render_patrol("未知分区", "err"), 400
     ok, msg = _cc.reset_section(section, operator=_cfg_operator(), ip=request.remote_addr or "")
-    label = "巡检计划" if section == "patrol" else "四项巡检项明细"
+    label = "巡检计划" if section == "patrol" else "巡检项明细"
     if ok:
         return _render_patrol(label + "已恢复默认，下一轮探针生效。", "ok")
     return _render_patrol("恢复默认失败：" + msg, "err"), 400

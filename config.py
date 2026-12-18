@@ -57,6 +57,10 @@ TEMP_EXIT_PUBLIC_URL_PREFIX = "/spa/H5/temp-exit"
 INTERNAL_EXIT_OUTPUT_DIR = os.path.normpath(os.path.join(SPA_ROOT_DIR, "H5", "internal-exit"))
 INTERNAL_EXIT_PUBLIC_URL_PREFIX = "/spa/H5/internal-exit"
 
+# 测试流程「物资出门线上审批流程(测试)」（formtable_main_726，字段同 719）
+TEST_EXIT_OUTPUT_DIR = os.path.normpath(os.path.join(SPA_ROOT_DIR, "H5", "test-exit"))
+TEST_EXIT_PUBLIC_URL_PREFIX = "/spa/H5/test-exit"
+
 # H5 对外访问的站点根地址，例如 http://192.168.70.49:5000
 # 留空 = 接口只返回相对路径 /spa/H5/exit/xxx.html（OA 侧需自己拼域名）
 # 填写 = 接口直接返回完整 URL，OA 拿到即可生成二维码，不用再拼

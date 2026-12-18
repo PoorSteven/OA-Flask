@@ -186,7 +186,7 @@ def create_app() -> Flask:
     @flask_app.before_request
     def handle_preflight():
         """OPTIONS 预检直接返回：只对白名单 Origin 输出 CORS 头，其余留空由浏览器拦。"""
-        # 路由已注册 OPTIONS 的三个 build 接口也会走到这里，但本项目统一在这里
+        # 路由已注册 OPTIONS 的各 build 接口也会走到这里，但本项目统一在这里
         # 短路返回带 CORS 的 204，避免接口内再各写一份预检逻辑（旧行为兼容）。
         if request.method == "OPTIONS":
             resp = make_response("", 204)

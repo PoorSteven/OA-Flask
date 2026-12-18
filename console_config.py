@@ -4,7 +4,7 @@
 
 - `patrol`    每日巡检计划：`count`（1~24）、`times`（`HH:MM` 列表，数量=count、去重、升序）、
               `host_alert_enabled`（宿主机阈值告警开关，默认关）。
-- `services`  `db/719/720/724` 四项巡检明细：`display_name`、`enabled_check`、`enabled_alert`、
+- `services`  `db` + 注册表各流程 tag（当前 719/720/724/726）巡检明细：`display_name`、`enabled_check`、`enabled_alert`、
               `slow_ms`（0~60000）、`note`、`in_daily_summary`。
 - `templates` 五个 OA 消息模板：`test/daily_summary/alert_trigger/alert_recover/alert_ack`。
 
@@ -37,7 +37,10 @@ OPS_LOG_FILE = os.path.join(_cfg.LOG_DIR, "admin_ops.jsonl")
 SCHEMA_VERSION = 1
 
 SECTIONS = ("patrol", "services", "templates")
-SERVICE_KEYS = ("db", "719", "720", "724")
+# 服务键随 flows 注册表自动扩展：db + 每个注册流程的 tag（新增流程无需再改这里）
+from flows import FLOWS as _FLOWS  # noqa: E402  (只依赖 config，无循环导入)
+
+SERVICE_KEYS = ("db",) + tuple(f.tag for f in _FLOWS)
 TEMPLATE_IDS = ("test", "daily_summary", "alert_trigger", "alert_recover", "alert_ack")
 
 DEFAULT_PATROL = {"count": 1, "times": ["08:30"], "host_alert_enabled": False}
@@ -51,6 +54,8 @@ DEFAULT_SERVICES = {
             "slow_ms": 3000, "note": "", "in_daily_summary": True},
     "724": {"display_name": "内部物资出门证", "enabled_check": True, "enabled_alert": True,
             "slow_ms": 3000, "note": "", "in_daily_summary": True},
+    "726": {"display_name": "物资出门线上审批(测试)", "enabled_check": True, "enabled_alert": True,
+            "slow_ms": 3000, "note": "测试流程，毕业演示专用", "in_daily_summary": True},
 }
 
 # 默认正文与现网文案一致（回归基线，改版前先跑 selftest 默认渲染断言）

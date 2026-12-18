@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="robots" content="noindex,nofollow" />
+<meta name="theme-color" content="#2c4139" />
+<title>出门证 · 扫码核验</title>
+<style>
+  :root{
+    --ink:#1b2420; --ink2:#3d4a44; --mut:#6d7b74; --line:#e4e9e6; --bg:#f5f7f6;
+    --brand:#3a544a; --brand-d:#2c4139; --brand-l:#eaf1ee;
+    --gold:#a8853f; --gold-l:#f8f3e6;
+    --ok:#17694a; --ok-bg:#e9f5ee;
+    --warn:#8a5300; --warn-bg:#fdf2dd; --warn-line:#ecd6a8;
+    --bad:#98241c; --bad-bg:#fbecea; --bad-line:#efc9c4;
+    --r:14px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.62;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased}
+  .mono{font-family:ui-monospace,"SF Mono","Cascadia Mono",Consolas,"Courier New",monospace;font-variant-numeric:tabular-nums}
+  .wrap{max-width:720px;margin:0 auto;padding:14px 14px 34px}
+
+  /* ---------- 顶部 ---------- */
+  .hero{position:relative;overflow:hidden;border-radius:18px;padding:18px 18px 16px;color:#fff;
+    background:linear-gradient(150deg,#24352f 0%,#3a544a 54%,#557668 100%);
+    box-shadow:0 10px 24px -14px rgba(36,53,47,.6)}
+  .hero::after{content:"";position:absolute;right:-58px;top:-66px;width:196px;height:196px;border-radius:50%;
+    background:radial-gradient(circle at 30% 30%,rgba(226,206,158,.26),rgba(255,255,255,0) 68%)}
+  .hero .kick{font-size:12.5px;letter-spacing:.14em;opacity:.84;display:flex;align-items:center;gap:7px}
+  .hero .kick i{width:6px;height:6px;border-radius:50%;background:#d9c48d;display:inline-block}
+  .title-row{margin-top:9px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  .title{flex:1 1 auto;min-width:0;font-size:22px;font-weight:700;letter-spacing:.04em;line-height:1.25;
+    text-shadow:0 1px 0 rgba(0,0,0,.14);word-break:break-all}
+  .ver{align-self:flex-start;margin-top:1px;flex:0 0 auto;font-size:14.5px;font-weight:600;letter-spacing:.04em;
+    padding:6px 12px;border-radius:9px;color:#f6eeda;background:rgba(226,206,158,.16);
+    border:1px solid rgba(226,206,158,.5);box-shadow:0 2px 10px -6px rgba(0,0,0,.4)}
+  .title::after{content:"";display:block;width:44px;height:2px;border-radius:2px;
+    background:linear-gradient(90deg,#d9c48d,rgba(217,196,141,0));margin-top:9px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:11px}
+  .chip{font-size:12.5px;padding:4px 10px;border-radius:8px;background:rgba(255,255,255,.13);
+    border:1px solid rgba(255,255,255,.22);white-space:nowrap}
+  .chip b{font-weight:600}
+  .chip.hot{background:rgba(226,206,158,.2);border-color:rgba(226,206,158,.55);color:#f2e8cd}
+
+  /* ---------- 状态条 ---------- */
+  .state{display:flex;gap:9px;align-items:flex-start;margin-top:12px;padding:11px 14px;border-radius:12px;
+    font-size:14px;font-weight:600;line-height:1.5;border:1px solid transparent}
+  .state .ic{flex:0 0 18px;height:18px;margin-top:2px;border-radius:50%;display:flex;align-items:center;
+    justify-content:center;font-size:11px;color:#fff;font-weight:700}
+  .state.ok{background:var(--ok-bg);color:var(--ok);border-color:#c8e5d4}
+  .state.ok .ic{background:var(--ok)}
+  .state.warn{background:var(--warn-bg);color:var(--warn);border-color:var(--warn-line)}
+  .state.warn .ic{background:var(--warn)}
+  .state.bad{background:var(--bad-bg);color:var(--bad);border-color:var(--bad-line)}
+  .state.bad .ic{background:var(--bad)}
+
+  /* ---------- 卡片 ---------- */
+  .card{margin-top:12px;background:#fff;border:1px solid var(--line);border-radius:var(--r);overflow:hidden;
+    box-shadow:0 3px 14px -10px rgba(20,40,32,.24)}
+  .hd{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 15px;
+    border-bottom:1px solid var(--line);background:linear-gradient(180deg,#fdfefd,#fff)}
+  .hd h3{margin:0;font-size:14.5px;font-weight:600;letter-spacing:.02em;display:flex;align-items:center;gap:8px}
+  .hd h3::before{content:"";width:3px;height:14px;border-radius:2px;background:var(--gold)}
+  .hd em{font-style:normal;font-size:12.5px;color:var(--mut);font-weight:400}
+  .body{padding:4px 15px 12px}
+
+  .grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px}
+  .it{padding:9px 0;border-bottom:1px dashed #eef1ef;min-width:0}
+  .it .k{font-size:12.5px;color:var(--mut)}
+  .it .v{margin-top:2px;font-size:14.5px;font-weight:600;color:var(--ink);word-break:break-word}
+  .it.span2{grid-column:1/-1;border-bottom:1px dashed #eef1ef}
+  .it.span2:last-child{border-bottom:0}
+  .plate{display:inline-flex;align-items:center;border-radius:7px;overflow:hidden;
+    border:1px solid #26332d;background:#1e2a25;color:#fff;padding:2px 0;box-shadow:0 2px 6px -3px rgba(0,0,0,.4)}
+  .plate .p1{font-size:12px;padding:2px 6px 2px 8px;opacity:.9;border-right:1px solid rgba(255,255,255,.22)}
+  .plate .p2{font-size:14.5px;font-weight:700;letter-spacing:.11em;padding:2px 10px 2px 8px}
+
+  .quote{margin:8px 0 10px;padding:11px 13px;border-radius:10px;background:#f8faf9;border:1px solid #e8eeea;
+    font-size:14px;color:var(--ink2);line-height:1.72;position:relative}
+  .quote::before{content:"";position:absolute;left:0;top:11px;bottom:11px;width:3px;border-radius:3px;
+    background:#c9b483}
+
+  /* ---------- 明细 ---------- */
+  .items{padding:0}
+  .row{display:flex;gap:10px;align-items:flex-start;padding:11px 15px;border-bottom:1px solid #f1f4f2}
+  .row:last-child{border-bottom:0}
+  .idx{flex:0 0 22px;height:22px;border-radius:7px;background:var(--brand-l);color:var(--brand-d);
+    font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;margin-top:1px}
+  .nm{flex:1 1 auto;min-width:0}
+  .nm .n{font-size:14.5px;font-weight:600;word-break:break-word}
+  .nm .s{font-size:12.5px;color:var(--mut);margin-top:2px}
+  .nm .s .x{color:#9aa7a1}
+  .nm .rmk{font-size:12px;color:#94a099;margin-top:2px;padding-left:1px}
+  .amt{flex:0 0 auto;text-align:right;white-space:nowrap;padding-left:6px}
+  .amt b{font-size:14.5px;font-weight:700;letter-spacing:-.01em}
+  .sum{display:flex;justify-content:space-between;align-items:baseline;padding:12px 15px;background:#fafbfa;
+    border-top:1px solid var(--line)}
+  .sum .l{font-size:13px;color:var(--mut)}
+  .sum .r{text-align:right}
+  .sum .r .cny{font-size:11.5px;color:var(--mut);margin-right:3px}
+  .sum .r b{font-size:19px;font-weight:700;letter-spacing:.01em}
+  .sum .r .cap{display:block;font-size:11.5px;color:var(--mut);margin-top:1px}
+
+  /* ---------- 审批 ---------- */
+  .tl{padding:6px 15px 10px}
+  .step{display:flex;gap:11px;padding:8px 0;position:relative}
+  .step:not(:last-child)::before{content:"";position:absolute;left:9.5px;top:28px;bottom:-4px;width:1px;
+    background:linear-gradient(180deg,#cfdcd5,#eef2ef)}
+  .dot{flex:0 0 20px;height:20px;border-radius:50%;border:2px solid #c9d6d0;background:#fff;margin-top:2px;
+    display:flex;align-items:center;justify-content:center;font-size:11px;color:transparent;font-weight:700;position:relative;z-index:1}
+  .dot.done{background:var(--ok);border-color:var(--ok);color:#fff}
+  .dot.wait{background:#fff;border-color:#d9d2bf;color:#b9a97e}
+  .step .txt{flex:1;min-width:0}
+  .step .n1{font-size:14px;font-weight:600}
+  .step .n2{font-size:12.5px;color:var(--mut);margin-top:1px}
+
+  /* ---------- 核验要点 ---------- */
+  .tips{padding:12px 15px 14px;font-size:13.5px;color:var(--ink2);line-height:1.8}
+  .tips ol{margin:0;padding-left:18px}
+  .tips li::marker{color:var(--gold);font-weight:700}
+
+  /* ---------- 页脚 ---------- */
+  .foot{margin-top:16px;text-align:center;font-size:12.5px;color:var(--mut);line-height:1.8}
+  .foot .note{color:#8a978f}
+  .foot .tok{display:inline-block;margin-top:4px;font-size:11.5px;letter-spacing:.06em;color:#8a978f}
+  .demo-tag{display:inline-block;margin-top:8px;font-size:11px;letter-spacing:.08em;color:#a8853f;
+    border:1px dashed #d9c48d;border-radius:999px;padding:2px 10px}
+
+  .toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,14px);background:#1b2420;color:#fff;
+    font-size:13.5px;padding:9px 16px;border-radius:999px;opacity:0;pointer-events:none;
+    transition:opacity .18s ease,transform .18s ease;z-index:99;box-shadow:0 8px 20px -8px rgba(0,0,0,.5)}
+  .toast.on{opacity:1;transform:translate(-50%,0)}
+
+  @media (min-width:560px){
+    .title{font-size:25px}
+    .wrap{padding:18px 18px 40px}
+  }
+  @media (prefers-reduced-motion:reduce){.toast{transition:none} }
+  @media print{
+    body{background:#fff}
+    .wrap{max-width:none;padding:0}
+    .hero{background:#fff;color:#000;border:1px solid #999;box-shadow:none}
+    .hero::after,.title::after{display:none}
+    .chip{background:#fff;color:#000;border-color:#999}
+    .card,.route{box-shadow:none;border-color:#bbb}
+    .toast,.demo-tag{display:none}
+  }
+</style>
+</head>
+<body>
+<div class="wrap" id="app"></div>
+<div class="toast" id="toast">已复制流程编号</div>
+
+<!-- 数据岛：服务端快照只把 JSON 塞进这里，绝不拼 HTML，防存储型 XSS -->
+<script type="application/json" id="doc-data">null</script>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ============ 演示数据（DEMO） ============
+   * 测试模板：地址后加参数即可切换展示形态，不需要后端
+   *   ?state=ok            正常有效（默认）
+   *   ?state=void          已作废
+   *   ?state=verified      已核验放行
+   *   ?state=expired       超过有效期
+   *   ?empty=1             空单（无明细）用于异常态排版检查
+   * 真实环境：数据岛有值时一律以数据岛为准，DEMO 自动失效。
+   */
+  /* ============ 演示数据 ============
+   * 字段与 formtable_main_719 / formtable_main_719_dt1 一一对应：
+   *   主表 lcbh 流程编号 · sqdw 申请单位 · sqbm 申请部门 · sqr 申请人
+   *        sqrq 预计出厂日期 · xgfj 相关附件 · bz 备注 · khmc 客户名称
+   *        xsht 销售合同号 · cphm 车牌号码
+   *   明细 wzmc 物资名称 · ggxh 规格型号 · dw 单位 · sl 数量
+   *        djy 单价(元) · jey 金额(元) · bz 备注
+   * 页面只展示门卫核验需要的字段；khmc / xsht / xgfj 仍随数据传递但不渲染。
+   * 测试开关：?state=void|verified|expired  ?empty=1  ?requestid=xxxx
+   */
+  var DEMO = {
+    requestid: '71007',
+    type: 'CMZ',
+    typeName: '出门证',
+    lcbh: 'CMZ-2026-0007',
+    status: '已生效',
+    sqdw: '生产制造中心（装配车间）',
+    sqbm: '装配车间 · 总装工段',
+    sqr: '周立群',
+    sqrq: '2026-12-17',
+    khmc: '绍兴精工模具有限公司',
+    xsht: 'XSHT-2026-1182',
+    cphm: '浙A·6X21L',
+    bz: '周转料架与包装箱须在 5 个工作日内归还，逾期由申请单位负责追回。',
+    items: [
+      { no: 1, wzmc: '阀体毛坯', ggxh: 'HT250 / DN80', dw: '件', sl: '20', djy: '62.00', jey: '1240.00', bz: '外协热处理后返厂' },
+      { no: 2, wzmc: '定位销套', ggxh: '45# / Φ32×90', dw: '套', sl: '12', djy: '48.50', jey: '582.00', bz: '' },
+      { no: 3, wzmc: '试制样件（含包装箱）', ggxh: '样件编号 SY-2612-A', dw: '箱', sl: '2', djy: '0', jey: '0', bz: '客户现场调试用' },
+      { no: 4, wzmc: '周转料架', ggxh: '专用铁架', dw: '个', sl: '3', djy: '0', jey: '0', bz: '需归还' }
+    ],
+    approvals: [
+      { node: '班组长', who: '陈志远', time: '2026-12-17 08:42', ok: true },
+      { node: '车间主任', who: '吕建国', time: '2026-12-17 09:15', ok: true },
+      { node: '生产部审核', who: '许文斌', time: '2026-12-17 09:48', ok: true },
+      { node: '财务核价', who: '钱 蕾', time: '2026-12-17 10:06', ok: true }
+    ],
+    snapshotAt: '2026-12-17 10:20',
+    token: 'DEMO-CMZ-0007'
+  };
+
+  var QS = (function () {
+    var o = {};
+    location.search.replace(/^\?/, '').split('&').forEach(function (s) {
+      if (!s) return;
+      var i = s.indexOf('='), k = i < 0 ? s : s.slice(0, i), v = i < 0 ? '' : s.slice(i + 1);
+      try { o[decodeURIComponent(k)] = decodeURIComponent(v.replace(/\+/g, ' ')); } catch (e) { o[k] = v; }
+    });
+    return o;
+  })();
+
+  var API = QS.api || window.FORM_API || '';
+
+  /* -------- 取数：数据岛 → 地址栏演示参数 → ?requestid 接口 → DEMO -------- */
+  function readIsland() {
+    var el = document.getElementById('doc-data');
+    var txt = el ? (el.textContent || '').trim() : '';
+    if (!txt || txt === 'null') return null;
+    try {
+      var o = JSON.parse(txt);
+      return (o && typeof o === 'object') ? o : null;
+    } catch (e) { return null; }
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function num(v) {
+    var n = parseFloat(String(v == null ? '' : v).replace(/[,\s¥￥]/g, ''));
+    return isFinite(n) ? n : 0;
+  }
+  function money(n) {
+    return num(n).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function cnMoney(n) {
+    n = Math.abs(num(n));
+    var cents = Math.round(n * 100);                 // 先折算到"分"，规避浮点误差
+    if (!cents) return '零元整';
+    var D = '零壹贰叁肆伍陆柒捌玖', U = ['', '拾', '佰', '仟'], G = ['', '万', '亿', '万亿'];
+    var intPart = Math.floor(cents / 100);
+    var jiao = Math.floor(cents / 10) % 10, fen = cents % 10;
+
+    function sec(s) {                                // 四位一组转大写
+      var r = '', z = false;
+      for (var i = 0; i < s.length; i++) {
+        var d = +s.charAt(i), p = s.length - 1 - i;
+        if (d === 0) { z = true; }
+        else { if (z && r) r += '零'; r += D.charAt(d) + U[p]; z = false; }
+      }
+      return r;
+    }
+
+    var s = String(intPart), groups = [];
+    while (s.length) { groups.unshift(s.slice(-4)); s = s.slice(0, -4); }
+    var out = '';
+    for (var i = 0; i < groups.length; i++) {
+      var gv = parseInt(groups[i], 10), gi = groups.length - 1 - i;
+      if (!gv) continue;                             // 整段为零时跳过，不读"零万"
+      if (out && gv < 1000) out += '零';              // 段首缺千位，补"零"
+      out += sec(groups[i]) + (G[gi] || '');
+    }
+    if (!out) out = '零';
+
+    var dec;
+    if (!jiao && !fen) dec = '整';
+    else if (!fen) dec = D.charAt(jiao) + '角整';
+    else if (!jiao) dec = '零' + D.charAt(fen) + '分';
+    else dec = D.charAt(jiao) + '角' + D.charAt(fen) + '分';
+    return out + '元' + dec;
+  }
+
+  /* -------- 测试用：地址栏改写状态 -------- */
+  function applyState(doc) {
+    var s = (QS.state || '').toLowerCase();
+    if (s === 'void' || s === 'invalid') doc.status = '已作废';
+    else if (s === 'verified' || s === 'checked') {
+      doc.status = '已核验';
+      doc.verify = { who: '门卫 王师傅', time: '2026-12-17 11:35' };
+    } else if (s === 'expired') {
+      doc._expired = true;
+    }
+    if (QS.empty === '1') { doc.items = []; doc.total = '0'; }
+    return doc;
+  }
+
+  /* -------- 状态判定 --------
+   * 测试版：单据数据视为永久有效，不按预计出厂日期自动判过期；
+   * 仅"已作废 / 已核验 / 审批未通过"三种情况拦截。
+   * 真数据里 OA 的流程态（待提交/审批中/已退回/流程不存在）同样拦截。
+   * 仍可用 ?state=expired 手动演示超期形态。
+   */
+  function judge(doc) {
+    if (doc.status === '已作废') {
+      return { c: 'bad', ic: '×', t: '单据已作废，禁止放行。请留置物资并联系开具部门' };
+    }
+    if (doc.status === '已核验') {
+      var w = doc.verify && doc.verify.who ? '（' + doc.verify.who + '）' : '';
+      return { c: 'bad', ic: '✓', t: '已于' + (doc.verify && doc.verify.time ? ' ' + doc.verify.time + ' ' : '') + w
+        + '核验放行，同一单据不得二次出门' };
+    }
+    if (doc.status === '已退回') {
+      return { c: 'bad', ic: '×', t: '流程已退回，不得放行。请退回申请部门修改后重新提交' };
+    }
+    if (doc.status === '待提交' || doc.status === '审批中') {
+      return { c: 'warn', ic: '!', t: '流程' + doc.status + '，尚未归档，暂缓放行' };
+    }
+    if (doc.status === '流程不存在') {
+      return { c: 'warn', ic: '!', t: '未查询到流程状态，请核对单号或联系开具部门' };
+    }
+    if (doc._expired) {
+      return { c: 'warn', ic: '!', t: '预计出厂日期为 ' + expiryLabel(doc) + '，非当日出门须重新开具后放行' };
+    }
+    var pend = (doc.approvals || []).filter(function (a) { return a.ok === false; });
+    if (pend.length) return { c: 'warn', ic: '!', t: '仍有 ' + pend.length + ' 个审批节点未通过，暂缓放行' };
+    return { c: 'ok', ic: '✓', t: '单据有效，可核对物资、数量与车辆后放行' };
+  }
+
+  /* -------- 有效期展示（仅 ?state=expired 手动演示用） -------- */
+  function expiryLabel(doc) {
+    if (doc.validUntil) return String(doc.validUntil);
+    return doc.sqrq ? String(doc.sqrq).slice(0, 10) : '—';
+  }
+
+  /* -------- 字段归一：主表 719 / 明细 719_dt1 物理名 → 页面键 -------- */
+  var KEY_ALIAS = {
+    '流程编号': 'lcbh', '申请单位': 'sqdw', '申报单位': 'sqdw', '申请部门': 'sqbm', '申请人': 'sqr',
+    '申请日期': 'sqrq', '预计出厂日期': 'sqrq', '出厂日期': 'sqrq', '日期': 'sqrq',
+    '相关附件': 'xgfj', '备注': 'bz', '物资出厂理由': 'wzccly',
+    '客户名称': 'khmc', '往来单位': 'khmc', '收货单位': 'khmc', '销售合同号': 'xsht', '车牌号码': 'cphm'
+  };
+  var ITEM_ALIAS = {
+    wzmc: 'name', ggxh: 'spec', dw: 'unit', sl: 'qty', djy: 'price', jey: 'amount', bz: 'note',
+    remark: 'note', amount: 'amount',
+    '物资名称': 'name', '规格型号': 'spec', '单位': 'unit', '数量': 'qty',
+    '单价': 'price', '金额': 'amount'
+  };
+  function normalize(doc) {
+    // 主表键：no / plate 兼容旧结构
+    if (!doc.lcbh) doc.lcbh = doc.no;
+    if (!doc.cphm) doc.cphm = doc.plate || doc.plateNo;
+    if (!doc.sqrq && doc.applyDate) doc.sqrq = doc.applyDate;
+    if (Array.isArray(doc.fields)) {                 // 兼容 {k,v} 键值数组
+      doc.fields.forEach(function (f) {
+        if (!f || !f.k) return;
+        var key = KEY_ALIAS[String(f.k).trim()];
+        if (key && !doc[key]) doc[key] = f.v;
+      });
+    }
+    // 审批节点：后端返回 flowLogs（node/actor/time/action/remark），页面用 approvals
+    if (!Array.isArray(doc.approvals) && Array.isArray(doc.flowLogs)) {
+      doc.approvals = doc.flowLogs.map(function (f) {
+        var rm = [f.action, f.remark].filter(Boolean).join(' · ');
+        return { node: f.node || '', who: f.actor || '', time: f.time || '', ok: true, remark: rm };
+      });
+    }
+    // 明细键归一
+    if (Array.isArray(doc.items)) {
+      doc.items = doc.items.map(function (x) {
+        var o = {};
+        for (var k in x) o[ITEM_ALIAS[k] || k] = x[k];
+        return o;
+      });
+    }
+    if (!doc.typeName && doc.type) {
+      doc.typeName = { CMZ: '出门证', LSCC: '物资临时出厂凭单', INT: '内部物资出门证', ZBCZ: '内部物资出门证' }[doc.type] || '出门证';
+    }
+    // 合计：表单无合计字段，取明细 jey 之和
+    if (doc.total == null && Array.isArray(doc.items)) {
+      doc.total = doc.items.reduce(function (s, x) {
+        var a = (x.amount != null && x.amount !== '') ? num(x.amount) : num(x.qty) * num(x.price);
+        return s + a;
+      }, 0).toFixed(2);
+    }
+    return doc;
+  }
+
+  function render(doc) {
+    doc = normalize(applyState(doc || {}));
+    var st = judge(doc);
+    var h = [];
+    var no = doc.lcbh || ('NO-' + (doc.requestid || ''));       // lcbh 流程编号
+    var items = Array.isArray(doc.items) ? doc.items : [];
+
+    /* ---------- 顶部：流程编号 + 版本徽章 ---------- */
+    h.push('<div class="hero">'
+      + '<div class="kick"><i></i>' + esc(doc.typeName || '出门证') + ' · 扫码核验</div>'
+      + '<div class="title-row"><div class="title mono">' + esc(no) + '</div>'
+      + '<span class="ver">（测试版）</span></div>');
+
+    var chips = [];
+    if (doc.sqrq) chips.push('预计出厂 ' + esc(String(doc.sqrq).slice(0, 10)));
+    if (items.length) chips.push('物资 ' + items.length + ' 项');
+    if (chips.length) {
+      h.push('<div class="chips">');
+      chips.forEach(function (c) { h.push('<div class="chip">' + c + '</div>'); });
+      h.push('</div>');
+    }
+    h.push('</div>');
+
+    /* ---------- 状态条 ---------- */
+    h.push('<div class="state ' + st.c + '"><div class="ic">' + esc(st.ic) + '</div><div>' + esc(st.t) + '</div></div>');
+
+    /* ---------- 单据信息 ---------- */
+    var kv = [];
+    function it(k, v, span2) {
+      kv.push('<div class="it' + (span2 ? ' span2' : '') + '"><div class="k">' + esc(k) + '</div>'
+        + '<div class="v">' + v + '</div></div>');
+    }
+    if (doc.sqdw) it('申请单位', esc(doc.sqdw), true);
+    if (doc.sqbm) it('申请部门', esc(doc.sqbm));
+    if (doc.sqr) it('申请人', esc(doc.sqr));
+    if (doc.sqrq) it('预计出厂日期', '<span class="mono">' + esc(String(doc.sqrq).slice(0, 10)) + '</span>');
+    if (doc.cphm) {
+      var p = String(doc.cphm), f = /^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼使领]/.test(p.charAt(0)) ? p.charAt(0) : '';
+      it('车牌号码', '<span class="plate"><span class="p1">' + esc(f || '车牌') + '</span>'
+        + '<span class="p2 mono">' + esc(f ? p.slice(1) : p) + '</span></span>');
+    }
+    if (doc.bz) it('备注', esc(doc.bz), true);
+    if (kv.length) {
+      h.push('<div class="card"><div class="hd"><h3>单据信息</h3><em>表单定格</em></div>'
+        + '<div class="body"><div class="grid2">' + kv.join('') + '</div></div></div>');
+    }
+
+    /* ---------- 物资明细 ---------- */
+    var totalAmt = num(doc.total);
+    if (!totalAmt && items.length) {
+      totalAmt = items.reduce(function (s, x) {
+        return s + ((x.amount != null && x.amount !== '') ? num(x.amount) : num(x.qty) * num(x.price));
+      }, 0);
+    }
+    if (items.length) {
+      h.push('<div class="card"><div class="hd"><h3>物资明细</h3><em>' + items.length + ' 项</em></div><div class="items">');
+      items.forEach(function (x, i) {
+        var amt = (x.amount != null && x.amount !== '') ? num(x.amount) : num(x.qty) * num(x.price);
+        var sub = [];
+        if (x.spec) sub.push(esc(x.spec));
+        var mid = [];
+        if (x.unit) mid.push(esc(x.unit));
+        if (x.qty != null && x.qty !== '') mid.push('× ' + esc(x.qty));
+        if (num(x.price)) mid.push('× ¥' + money(x.price));
+        if (mid.length) sub.push(mid.join(' '));
+        h.push('<div class="row"><div class="idx">' + esc(x.no || i + 1) + '</div>'
+          + '<div class="nm"><div class="n">' + esc(x.name || '') + '</div>'
+          + (sub.length ? '<div class="s">' + sub.join(' · ') + '</div>' : '')
+          + (x.note ? '<div class="rmk">' + esc(x.note) + '</div>' : '') + '</div>'
+          + '<div class="amt"><b class="mono">' + (amt ? '¥' + money(amt) : '—') + '</b></div></div>');
+      });
+      h.push('</div><div class="sum"><div class="l">合计金额</div><div class="r">'
+        + '<span class="cny">¥</span><b class="mono">' + money(totalAmt) + '</b>'
+        + '<span class="cap">大写：' + esc(cnMoney(totalAmt)) + '</span></div></div></div>');
+    } else {
+      h.push('<div class="card"><div class="hd"><h3>物资明细</h3><em>0 项</em></div>'
+        + '<div class="tips" style="color:#98241c">未读取到明细数据，请核对表单采集配置或联系开具部门。</div></div>');
+    }
+
+    /* ---------- 流程审批节点 ---------- */
+    var ap = Array.isArray(doc.approvals) ? doc.approvals : [];
+    h.push('<div class="card"><div class="hd"><h3>流程审批节点</h3><em>' + (ap.length ? ap.length + ' 个节点' : '') + '</em></div>'
+      + '<div class="tl">');
+    if (ap.length) {
+      ap.forEach(function (a) {
+        var cls = a.ok === false ? ' wait' : ' done';
+        h.push('<div class="step"><div class="dot' + cls + '">' + (a.ok === false ? '·' : '✓') + '</div>'
+          + '<div class="txt"><div class="n1">' + esc(a.node || '') + '　' + esc(a.who || '') + '</div>'
+          + '<div class="n2 mono">' + esc(a.time || (a.ok === false ? '待处理' : ''))
+          + (a.remark ? ' · ' + esc(a.remark) : '') + '</div></div></div>');
+      });
+    } else {
+      h.push('<div class="step"><div class="dot"></div><div class="txt"><div class="n1">审批记录未同步</div>'
+        + '<div class="n2">以纸质单据签字为准</div></div></div>');
+    }
+    h.push('</div></div>');
+
+    /* ---------- 门卫核验要点 ---------- */
+    h.push('<div class="card"><div class="hd"><h3>门卫核验要点</h3></div><div class="tips"><ol>'
+      + '<li>核对<b>车牌号码</b>与本页一致，随车人员与申请人相符。</li>'
+      + '<li>逐项清点<b>物资名称、规格型号与数量</b>，与明细逐条对上；带出包装箱、料架等周转物资须登记归还期限。</li>'
+      + '<li>确认单据编号与纸质一致，<b>流程审批节点齐全</b>。</li>'
+      + '<li>记录实际出门时间，同一单据不得重复放行。</li>'
+      + '</ol></div></div>');
+
+    /* ---------- 页脚 ---------- */
+    h.push('<div class="foot">本页为电子核验页 · 生成于 <span class="mono">' + esc(doc.snapshotAt || '') + '</span><br>'
+      + '<span class="note">签字与印章以纸质单据为准，如有涂改以 OA 流程记录为最终依据</span><br>'
+      + '<span class="tok mono">核验码 ' + esc(String(doc.token || '').slice(0, 12)) + '</span>'
+      + (doc._demo ? '<br><span class="demo-tag">DEMO 测试数据</span>' : '')
+      + '</div>');
+
+    document.getElementById('app').innerHTML = h.join('');
+    document.title = (doc.typeName || '出门证') + ' ' + no + ' · 扫码核验';
+    bindCopy(no);
+  }
+
+  /* -------- 点编号复制（便于测试时取号） -------- */
+  function bindCopy(no) {
+    var tap = document.querySelector('.title');
+    if (!tap) return;
+    tap.style.cursor = 'pointer';
+    tap.title = '点击复制编号';
+    tap.addEventListener('click', function () {
+      var txt = String(no || '');
+      var done = function () {
+        var t = document.getElementById('toast');
+        if (!t) return;
+        t.textContent = '已复制 ' + txt;
+        t.classList.add('on');
+        clearTimeout(t._tm);
+        t._tm = setTimeout(function () { t.classList.remove('on'); }, 1600);
+      };
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(done, done);
+        } else {
+          var ta = document.createElement('textarea');
+          ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+          document.body.appendChild(ta); ta.select();
+          document.execCommand('copy'); document.body.removeChild(ta); done();
+        }
+      } catch (e) { done(); }
+    });
+  }
+
+  /* -------- 启动 -------- */
+  var island = readIsland();
+  if (island) {
+    render(island);
+  } else if (QS.state || QS.empty) {
+    var d = JSON.parse(JSON.stringify(DEMO));
+    d._demo = true;
+    render(d);                                     // 纯前端演示，不打后端
+  } else if (QS.requestid) {
+    fetch(API + '/api/form?requestid=' + encodeURIComponent(QS.requestid), { credentials: 'omit' })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (j) { render(j && j.doc ? j.doc : j); })
+      .catch(function () { var e = JSON.parse(JSON.stringify(DEMO)); e._demo = true; render(e); });
+  } else {
+    var e2 = JSON.parse(JSON.stringify(DEMO));
+    e2._demo = true;
+    render(e2);
+  }
+})();
+</script>
+</body>
+</html>

@@ -482,9 +482,9 @@ def _append_alert(entry: dict) -> None:
 def _alert_svc_cfg() -> dict:
     """R-13：告警侧巡检项配置（enabled_alert）；读取失败回落默认，绝不抛出。"""
     try:
-        from console_config import load_config, DEFAULT_SERVICES
+        from console_config import load_config, DEFAULT_SERVICES, SERVICE_KEYS
         got = load_config().get("services") or {}
-        return {k: (got.get(k) or DEFAULT_SERVICES.get(k) or {}) for k in ("db", "719", "720", "724")}
+        return {k: (got.get(k) or DEFAULT_SERVICES.get(k) or {}) for k in SERVICE_KEYS}
     except Exception:
         return {}
 

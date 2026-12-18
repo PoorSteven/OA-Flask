@@ -32,7 +32,8 @@ BIND="${_ENV_BIND:-$BIND}"
 mkdir -p "$APP_DIR/logs" \
          "$APP_DIR/data/www/spa/H5/exit" \
          "$APP_DIR/data/www/spa/H5/temp-exit" \
-         "$APP_DIR/data/www/spa/H5/internal-exit"
+         "$APP_DIR/data/www/spa/H5/internal-exit" \
+         "$APP_DIR/data/www/spa/H5/test-exit"
 
 # 默认只监听本机，由 Nginx 反代对外；OA 直连则改 .env 的 BIND=0.0.0.0
 echo "[启动] $BIND:$PORT  workers=$WORKERS"

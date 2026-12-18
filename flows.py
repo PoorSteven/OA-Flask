@@ -19,6 +19,8 @@ from config import (
     TEMP_EXIT_PUBLIC_URL_PREFIX,
     INTERNAL_EXIT_OUTPUT_DIR,
     INTERNAL_EXIT_PUBLIC_URL_PREFIX,
+    TEST_EXIT_OUTPUT_DIR,
+    TEST_EXIT_PUBLIC_URL_PREFIX,
 )
 
 
@@ -81,6 +83,13 @@ FLOWS: tuple = (
         route="/api/internal-exit-permit/build-by-req",
         query_ref="services.internal_exit_724.query_doc_bundle_724",
         render_ref="services.internal_exit_724.build_h5_html_724",
+    ),
+    FlowDefinition(
+        tag="726", name="物资出门线上审批(测试)", table="formtable_main_726",
+        output_dir=TEST_EXIT_OUTPUT_DIR, url_prefix=TEST_EXIT_PUBLIC_URL_PREFIX,
+        route="/api/test-exit-permit/build-by-req",
+        query_ref="services.test_exit_726.query_doc_bundle_726",
+        render_ref="services.test_exit_726.build_h5_html_726",
     ),
 )
 

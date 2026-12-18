@@ -197,17 +197,19 @@ check("单据信息按 申请|接收 成对渲染",
       "pair('申请部门'" in _src724 and "'接收部门'" in _src724
       and "pair('经办人'" in _src724 and "'接收人'" in _src724)
 
-print("[6b] 三个流程模板均已外置且注入方式一致")
+print("[6b] 四个流程模板均已外置且注入方式一致")
 import io as _io
 import os as _os
 from config import BASE_DIR as _BASE
 from services.exit_719 import build_h5_html_719
 from services.temp_exit_720 import build_h5_html_720
+from services.test_exit_726 import build_h5_html_726
 
 _TPL = {
     "exit_719.html": build_h5_html_719,
     "temp_exit_720.html": build_h5_html_720,
     "internal_exit.html": build_h5_html_724,
+    "test_exit_726.html": build_h5_html_726,
 }
 for tpl, fn in _TPL.items():
     path = _os.path.join(_BASE, "templates", tpl)
@@ -219,7 +221,7 @@ for tpl, fn in _TPL.items():
     check(f"{tpl} 带 DATA_HASH 注释", out.startswith("<!-- DATA_HASH: " + "b" * 32 + " -->"))
 
 # 719/720 的 service 不得再内联 HTML（这是本次外置的核心目的）
-for svc in ("exit_719.py", "temp_exit_720.py", "internal_exit_724.py"):
+for svc in ("exit_719.py", "temp_exit_720.py", "internal_exit_724.py", "test_exit_726.py"):
     py = _io.open(_os.path.join(_BASE, "services", svc), encoding="utf-8").read()
     check(f"{svc} 不含内联 <style>", "<style>" not in py)
     check(f"{svc} 走 make_h5_builder", "make_h5_builder" in py)
@@ -558,7 +560,7 @@ print("[14] flows 注册表（新增流程只加一行，路由/探针/后台全
 from flows import FLOWS, validate_registry, get_flow, flow_by_route
 from routes.permit_api import _SPA_RE, is_rate_limited
 
-check("注册表含 719/720/724 三条", [f.tag for f in FLOWS] == ["719", "720", "724"], [f.tag for f in FLOWS])
+check("注册表含 719/720/724/726 四条", [f.tag for f in FLOWS] == ["719", "720", "724", "726"], [f.tag for f in FLOWS])
 check("validate_registry() 无问题", validate_registry() == [], validate_registry())
 check("get_flow 按 tag 反查", get_flow("724") is not None and get_flow("724").name == "内部物资出门证")
 check("get_flow 查不到返回 None", get_flow("999") is None)
@@ -569,10 +571,11 @@ check("query_fn/render_fn 能解析",
       callable(get_flow("719").query_fn) and callable(get_flow("719").render_fn))
 # 路由应由注册表自动生成，不用手写三条
 _eps = {r.endpoint for r in _app.url_map.iter_rules()}
-check("三条 build 路由已注册", all(f"permit_api.build_flow_{t}" in _eps for t in ("719", "720", "724")), _eps)
+check("四条 build 路由已注册", all(f"permit_api.build_flow_{t}" in _eps for t in ("719", "720", "724", "726")), _eps)
 # SPA 白名单正则从注册表生成：三个目录都放行，非注册目录与穿越拦截
 for _p, _want in [("H5/exit/123.html", True), ("H5/temp-exit/42.html", True),
-                  ("H5/internal-exit/355155.html", True), ("H5/evil/1.html", False),
+                  ("H5/internal-exit/355155.html", True), ("H5/test-exit/123.html", True),
+                  ("H5/evil/1.html", False),
                   ("H5/exit/../config.py", False), ("H5/exit/abc.html", False)]:
     check(f"SPA 正则 {_p} -> {'放行形状' if _want else '拦截'}", bool(_SPA_RE.match(_p)) == _want, _p)
 
@@ -693,7 +696,7 @@ check("非法 tab 回落大盘", _r.status_code == 200 and "注册 API 服务" i
 _r = _c.get("/admin/console/data")
 _j = _r.get_json() if _r.get_json() else {}
 check("GET /admin/console/data 200 JSON", _r.status_code == 200 and isinstance(_j, dict), _r.status_code)
-check("console/data 含三服务且每条有 route", len(_j.get("services") or []) == 3 and all(s.get("route") for s in _j.get("services") or []), str(_j)[:200])
+check("console/data 含四服务且每条有 route", len(_j.get("services") or []) == 4 and all(s.get("route") for s in _j.get("services") or []), str(_j)[:200])
 check("console/data 带 hourly/errors/events 三个大盘字段", len(_j.get("hourly") or []) == 24 and isinstance(_j.get("errors"), list) and isinstance(_j.get("events"), list), "")
 
 # R-04 探针过期黄条：过期显示（含过期分钟与立即检测入口），新鲜时不显示
@@ -1787,7 +1790,7 @@ try:
     _d = _cc.default_config()
     check("R-16 default_config 含三分区与 schema_version=1",
           _d.get("schema_version") == 1 and set(_d["patrol"]) == {"count", "times", "host_alert_enabled"}
-          and tuple(_d["services"].keys()) == ("db", "719", "720", "724")
+          and tuple(_d["services"].keys()) == ("db", "719", "720", "724", "726")
           and tuple(_d["templates"].keys()) == _cc.TEMPLATE_IDS, list(_d.keys()))
     check("R-16 默认巡检 08:30 单次且宿主机告警默认关",
           _d["patrol"]["count"] == 1 and _d["patrol"]["times"] == ["08:30"]
@@ -1933,10 +1936,10 @@ try:
     _c13.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
     _r = _c13.get("/admin/login?tab=alerts&sub=patrol")
     _h13 = _r.get_data(as_text=True)
-    check("R-13 巡检配置页 200 含计划表单/四项卡片/导入导出",
+    check("R-13 巡检配置页 200 含计划表单/五项卡片/导入导出",
           _r.status_code == 200 and "每日巡检计划" in _h13 and "保存巡检计划" in _h13
-          and _h13.count('action="/admin/alerts/patrol/services"') == 4
-          and all(f'name="service" value="{k}"' in _h13 for k in ("db", "719", "720", "724"))
+          and _h13.count('action="/admin/alerts/patrol/services"') == 5
+          and all(f'name="service" value="{k}"' in _h13 for k in ("db", "719", "720", "724", "726"))
           and all(f'name="{f}"' in _h13 for f in ("display_name", "slow_ms", "enabled_check", "enabled_alert", "in_daily_summary", "note"))
           and 'action="/admin/alerts/patrol/import"' in _h13 and "/admin/alerts/patrol/export" in _h13, _r.status_code)
     check("R-13 巡检页有二级标签切换且不回显可编辑 SQL",
@@ -2032,8 +2035,8 @@ try:
     check("R-13 探针历史记录 disabled 标记",
           bool(_h13_hist) and any(a.get("tag") == "719" and a.get("disabled") is True for a in _h13_hist[-1]["apis"]), _h13_hist[-1:])
     _sum13 = _probe._summary_text(_data13)
-    check("R-13 每日摘要剔除 disabled 项（总数只计启用的 db+720+724=3）",
-          "3/3" in _sum13, _sum13)
+    check("R-13 每日摘要剔除 disabled 项（总数只计启用的 db+720+724+726=4）",
+          "4/4" in _sum13, _sum13)
 
     # 告警消费：enabled_alert=False 不进状态机；disabled 也不触发
     _cc13.save_section("services", {"720": {"enabled_alert": False, "enabled_check": True, "slow_ms": 3000,
@@ -2633,5 +2636,301 @@ finally:
     _notify._cfg.OA_MSG.clear()
     _notify._cfg.OA_MSG.update(_orig15["oa"])
     _sh.rmtree(_p15, ignore_errors=True)
+
+print("\n[30] 726 测试流程（物资出门线上审批(测试)，formtable_main_726 / _dt1）")
+import services.test_exit_726 as _m726
+import routes.permit_api as _pa30
+import metrics as _mt30
+
+_p30 = tempfile.mkdtemp(prefix="selftest-726-")
+_o30 = {
+    "conn": _m726.get_db_connection, "org": _m726.resolve_org_name,
+    "user": _m726.resolve_user_name, "gen": _pa30.generate_or_read_page,
+    "cfg": _cc.CONFIG_FILE, "bak": _cc.BAK_FILE, "ops": _cc.OPS_LOG_FILE,
+    "cc_cache": dict(_cc._cache),
+    "state": _notify.ALERT_STATE_FILE, "alerts": _notify.ALERTS_FILE,
+    "notify_log": _notify.NOTIFY_LOG_FILE, "access": _la.ACCESS_LOG_FILE,
+    "threshold": _notify._cfg.ALERT_FAIL_THRESHOLD,
+    "cooldown": _notify._cfg.ALERT_COOLDOWN_SECONDS,
+    "recover": _notify._cfg.ALERT_RECOVER_THRESHOLD,
+    "oa": dict(_notify._cfg.OA_MSG),
+}
+
+# ---- 726 服务：字段映射与异常 ----
+class _Cur726:
+    """按 SQL 关键字分派 726 主表 / _dt1 / 流程表。main=None 表示单据不存在。"""
+
+    def __init__(self, main_row, dt_rows, flow_row=None, logs=None):
+        self._main, self._dt, self._flow, self._logs = main_row, dt_rows, flow_row, logs or []
+        self._cur = []
+
+    def execute(self, sql, params=None):
+        s = " ".join(sql.split()).lower()
+        if "_dt1" in s:
+            self._cur = self._dt
+        elif "formtable_main_726" in s:
+            self._cur = [self._main] if self._main else []
+        elif "workflow_requestbase" in s:
+            self._cur = [self._flow] if self._flow else []
+        elif "workflow_requestlog" in s:
+            self._cur = self._logs
+        else:
+            self._cur = []
+
+    def fetchone(self):
+        return self._cur[0] if self._cur else None
+
+    def fetchall(self):
+        return self._cur or []
+
+
+def _conn726(cur):
+    return type("C", (), {"cursor": lambda s, as_dict=True: cur, "close": lambda s: None})()
+
+
+_MAIN726 = {
+    "id": 88, "requestId": 770001, "khmc": "测试客户A", "wzccly": "测试出厂",
+    "xshth": "HT-2026-001", "cphm": "浙B88888", "sqr": 33, "sqrq": "2026-12-18",
+    "xgfj": "", "bz": "毕业演示用", "lcbh": "CS-726-0001", "sqdw": 11, "sqbm": 22,
+}
+_DT726 = [
+    {"id": 1, "mainid": 88, "wzmc": "测试物资一", "ggxh": "A-1", "dw": "台",
+     "sl": 3, "djy": "10.5", "jey": "31.5", "bz": "备注1"},
+    {"id": 2, "mainid": 88, "wzmc": "测试物资二", "ggxh": "B-2", "dw": "箱",
+     "sl": 0, "djy": "2", "jey": "0", "bz": ""},
+]
+try:
+    _m726.resolve_org_name = lambda c, raw, kind: {"11": "测试公司", "22": "测试部门"}.get(str(raw), str(raw))
+    _m726.resolve_user_name = lambda c, raw: "王五"
+    _m726.get_db_connection = lambda: _conn726(_Cur726(_MAIN726, _DT726, {"currentnodetype": "3", "deleted": 0}, []))
+    _d726 = _m726.query_doc_bundle_726("770001")
+    check("726 typeName 为物资出门线上审批流程(测试) 且 type=OUT",
+          _d726["typeName"] == "物资出门线上审批流程(测试)" and _d726["type"] == "OUT", _d726["typeName"])
+    check("726 单号/车牌/日期映射（lcbh/cphm/sqrq）",
+          (_d726["no"], _d726["plateNo"], _d726["applyDate"]) == ("CS-726-0001", "浙B88888", "2026-12-18"),
+          (_d726["no"], _d726["plateNo"], _d726["applyDate"]))
+    _f726 = {x["k"]: x["v"] for x in _d726["fields"]}
+    check("726 主表字段顺序十项且中文键名正确",
+          [x["k"] for x in _d726["fields"]] == _m726.MAIN_FIELD_ORDER_726, [x["k"] for x in _d726["fields"]])
+    check("726 khmc/wzccly/xshth/bz 映射到中文键",
+          (_f726.get("客户名称"), _f726.get("物资出厂理由"), _f726.get("销售合同号"), _f726.get("备注"))
+          == ("测试客户A", "测试出厂", "HT-2026-001", "毕业演示用"), _f726)
+    check("726 sqdw/sqbm/sqr 解析为名称",
+          (_f726.get("申请单位"), _f726.get("申请部门"), _f726.get("申请人")) == ("测试公司", "测试部门", "王五"), _f726)
+    check("726 明细 2 条且序号从 1 起", len(_d726["items"]) == 2 and [i["no"] for i in _d726["items"]] == [1, 2], _d726["items"])
+    _i1 = _d726["items"][0]
+    check("726 明细 wzmc/ggxh/dw/sl/djy/jey/bz → name/spec/unit/qty/price/amount/remark",
+          (_i1["name"], _i1["spec"], _i1["unit"], _i1["qty"], _i1["price"], _i1["amount"], _i1["remark"])
+          == ("测试物资一", "A-1", "台", "3", "10.5", "31.5", "备注1"), _i1)
+    check("726 明细数量为 0 时保留 '0' 不吞空串", _d726["items"][1]["qty"] == "0", _d726["items"][1]["qty"])
+    check("726 归档单 → 已审批/ok", (_d726["status"], _d726["statusLevel"]) == ("已审批", "ok"), _d726["status"])
+    check("726 快照含 snapshotAt 且 requestid 为字符串",
+          isinstance(_d726["snapshotAt"], str) and _d726["requestid"] == "770001", _d726["requestid"])
+
+    _m726.get_db_connection = lambda: _conn726(_Cur726(None, []))
+    try:
+        _m726.query_doc_bundle_726("770999")
+        check("726 单据不存在应抛 LookupError", False)
+    except LookupError:
+        check("726 单据不存在抛 LookupError（路由转 404）", True)
+finally:
+    _m726.get_db_connection = _o30["conn"]
+    _m726.resolve_org_name = _o30["org"]
+    _m726.resolve_user_name = _o30["user"]
+
+# ---- 726 页面生成：独立测试版模板 + 数据岛注入 ----
+_o30_render = common.generate_or_read_page
+_tpl726 = _io.open(_m726.TEMPLATE_FILE, encoding="utf-8").read()
+check("726 使用独立模板 templates/test_exit_726.html",
+      os.path.basename(_m726.TEMPLATE_FILE) == "test_exit_726.html" and os.path.isfile(_m726.TEMPLATE_FILE), _m726.TEMPLATE_FILE)
+check("726 模板带（测试版）徽章与演示参数钩子",
+      "（测试版）" in _tpl726 and "QS.state" in _tpl726 and "QS.empty" in _tpl726, "")
+check("726 模板把 flowLogs 归一为审批节点", "doc.flowLogs.map" in _tpl726 and "doc.approvals" in _tpl726, "")
+check("726 模板覆盖 OA 流程态判定（待提交/审批中/已退回/流程不存在）",
+      all(k in _tpl726 for k in ("'已退回'", "'待提交'", "'审批中'", "'流程不存在'")), "")
+check("726 模板兼容 applyDate/plateNo/remark 字段别名",
+      "doc.applyDate" in _tpl726 and "doc.plateNo" in _tpl726 and "remark: 'note'" in _tpl726, "")
+_html726 = _m726.build_h5_html_726(_d726, data_hash="h" * 32)
+check("726 页面注入数据岛且含 DATA_HASH 注释",
+      'id="doc-data"' in _html726 and ("<!-- DATA_HASH: " + "h" * 32) in _html726, _html726[:80])
+check("726 页面数据岛含测试流程名与明细",
+      "物资出门线上审批流程(测试)" in _html726 and "测试物资一" in _html726, "")
+check("726 页面不含未替换的占位符",
+      common.DATA_ISLAND_PLACEHOLDER not in _html726, "")
+# </script> 闭合防护（备注里带闭合标签不会截断数据岛）
+_evil726 = dict(_d726, no="</script><script>alert(1)</script>")
+check("726 数据岛转义 </ 防止闭合注入",
+      "</script><script>alert(1)" not in _m726.build_h5_html_726(_evil726), "")
+
+# ---- build 路由：鉴权 / 400 / 200 / 404 / 503 与参数传递 ----
+_app30 = __import__("app").app
+_c30 = _app30.test_client()
+_route726 = "/api/test-exit-permit/build-by-req"
+_calls726 = []
+
+
+def _fake_gen30(req_id, output_dir, url_prefix, query_fn, render_fn):
+    _calls726.append((req_id, output_dir, url_prefix, query_fn, render_fn))
+    if req_id == "770404":
+        raise LookupError("单据不存在: 770404")
+    if req_id == "770503":
+        raise DbError("726.main", RuntimeError("boom"))
+    return {"code": 200, "msg": "ok", "action": "overwrite_and_read", "requestid": req_id,
+            "hash": "0" * 32, "file": "x", "url": f"{url_prefix}/{req_id}.html", "htmlLength": 10}
+
+
+try:
+    _pa30.generate_or_read_page = _fake_gen30
+    _la.ACCESS_LOG_FILE = os.path.join(_p30, "api_access.jsonl")
+    _hdr30 = {"X-Api-Token": "selftest-admin-token-123"}
+
+    _r = _c30.post(_route726, json={"requestid": "770001"})
+    check("726 路由未带 X-Api-Token → 401", _r.status_code == 401, _r.status_code)
+    _r = _c30.post(_route726, json={"requestid": "abc"}, headers=_hdr30)
+    check("726 路由非法 requestid → 400", _r.status_code == 400 and _r.get_json().get("code") == 400, _r.get_json())
+    _r = _c30.post(_route726, json={"requestid": "770001"}, headers=_hdr30)
+    _j = _r.get_json() or {}
+    check("726 路由 POST 200 返回 JSON 且 url 指向 /spa/H5/test-exit",
+          _r.status_code == 200 and _j.get("code") == 200 and _j.get("url", "").startswith("/spa/H5/test-exit/770001.html"), _j)
+    check("726 路由把流程的 output_dir/url_prefix/query/render 传给 generate_or_read_page",
+          len(_calls726) == 1 and _calls726[0][0] == "770001"
+          and _calls726[0][1] == get_flow("726").output_dir
+          and _calls726[0][2] == "/spa/H5/test-exit"
+          and _calls726[0][3] is get_flow("726").query_fn
+          and _calls726[0][4] is get_flow("726").render_fn, _calls726[-1][:3])
+    _r = _c30.get(_route726 + "?requestid=770001", headers=_hdr30)
+    check("726 路由 GET 也支持", _r.status_code == 200 and len(_calls726) == 2, _r.status_code)
+    _r = _c30.options(_route726, headers={"Origin": "http://oa.jgtec.com.cn"})
+    check("726 路由 OPTIONS 预检 204 且放行 OA 域名",
+          _r.status_code == 204 and _r.headers.get("Access-Control-Allow-Origin") == "http://oa.jgtec.com.cn",
+          (_r.status_code, _r.headers.get("Access-Control-Allow-Origin")))
+    _r = _c30.post(_route726, json={"requestid": "770404"}, headers=_hdr30)
+    check("726 单据不存在 → 404", _r.status_code == 404 and _r.get_json().get("code") == 404, _r.get_json())
+    _r = _c30.post(_route726, json={"requestid": "770503"}, headers=_hdr30)
+    check("726 查库异常 → 503 且带 stage=726.main",
+          _r.status_code == 503 and _r.get_json().get("stage") == "726.main", _r.get_json())
+
+    _log726 = [json.loads(l) for l in open(_la.ACCESS_LOG_FILE, encoding="utf-8").read().splitlines() if l.strip()]
+    check("726 每次调用都写 api_access.jsonl（含 path=/api/test-exit-permit/build-by-req）",
+          any(x.get("path") == _route726 and x.get("status_code") == 200 for x in _log726)
+          and any(x.get("path") == _route726 and x.get("status_code") == 404 for x in _log726), len(_log726))
+
+    # 真实落地：generate_or_read_page + 桩查询 + 临时目录
+    _q726 = lambda rid: _d726
+    _res726 = _o30_render("770001", _p30, "/spa/H5/test-exit", _q726, _m726.build_h5_html_726)
+    _page726 = os.path.join(_p30, "770001.html")
+    check("726 生成页落到 {requestid}.html 且返回 overwrite_and_read",
+          _res726.get("action") == "overwrite_and_read" and os.path.isfile(_page726), _res726.get("action"))
+    check("726 生成页文件内容含数据岛与流程名",
+          "物资出门线上审批流程(测试)" in open(_page726, encoding="utf-8").read(), "")
+    _res726b = _o30_render("770001", _p30, "/spa/H5/test-exit", lambda rid: (_ for _ in ()).throw(AssertionError("缓存命中不应再查库")), _m726.build_h5_html_726)
+    check("726 缓存 TTL 内直接复用不查库", _res726b.get("action") == "read_existing", _res726b.get("action"))
+finally:
+    _pa30.generate_or_read_page = _o30["gen"]
+    _la.ACCESS_LOG_FILE = _o30["access"]
+
+# ---- 后台：注册表下游（大盘/数据接口/日志筛选/巡检/告警） ----
+try:
+    _cc.CONFIG_FILE = os.path.join(_p30, "console_config.json")
+    _cc.BAK_FILE = os.path.join(_p30, "console_config.bak")
+    _cc.OPS_LOG_FILE = os.path.join(_p30, "admin_ops.jsonl")
+    _cc._cache.clear()
+    _cc._cache.update({"key": None, "data": None})
+    _notify.ALERT_STATE_FILE = os.path.join(_p30, "state.json")
+    _notify.ALERTS_FILE = os.path.join(_p30, "alerts.jsonl")
+    _notify.NOTIFY_LOG_FILE = os.path.join(_p30, "notify.jsonl")
+    _notify._cfg.OA_MSG.update(enabled=False)
+    _notify._cfg.ALERT_FAIL_THRESHOLD = 1
+    _notify._cfg.ALERT_COOLDOWN_SECONDS = 0
+    _notify._cfg.ALERT_RECOVER_THRESHOLD = 1
+
+    check("probe.FLOWS 含 726 且表为 formtable_main_726",
+          any(t == "726" and tbl == "formtable_main_726" for t, _n, tbl, _fn in _probe.FLOWS), _probe.FLOWS)
+    check("metrics 打点标签与注册表一致（726 可被记录）",
+          _mt30.record_generation("726", ok=True) is None and get_flow("726").route == _route726, "")
+
+    _c30a = _app30.test_client()
+    _authz._login_state.clear()
+    _c30a.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _html30 = _c30a.get("/admin/login?tab=dash").get_data(as_text=True)
+    check("后台大盘含 726 服务卡（测试流程名）",
+          "物资出门线上审批(测试)" in _html30 and "/api/test-exit-permit/build-by-req" in _html30, "")
+    _html30s = _c30a.get("/admin/login?tab=services").get_data(as_text=True)
+    check("服务目录页含 formtable_main_726 与 build 路由",
+          "formtable_main_726" in _html30s and _route726 in _html30s, "")
+    _html30l = _c30a.get("/admin/login?tab=logs").get_data(as_text=True)
+    check("日志页流程下拉含 726 选项",
+          f'<option value="{_route726}"' in _html30l and "物资出门线上审批(测试) (726)" in _html30l, "")
+    _html30p = _c30a.get("/admin/login?tab=alerts&sub=patrol").get_data(as_text=True)
+    check("巡检配置页含 726 卡片（service=726 表单）",
+          'name="service" value="726"' in _html30p or 'value="726"' in _html30p, "")
+    _html30r = _c30a.get("/admin/login?tab=alerts").get_data(as_text=True)
+    check("告警记录页服务下拉含 726",
+          '<option value="726"' in _html30r and "物资出门线上审批(测试)" in _html30r, "")
+
+    _d30 = (_c30a.get("/admin/console/data").get_json() or {})
+    _svc30 = [s for s in _d30.get("services") or [] if s.get("tag") == "726"]
+    check("/admin/console/data 含 726 服务（name/table/route）",
+          len(_svc30) == 1 and _svc30[0].get("table") == "formtable_main_726"
+          and _svc30[0].get("route") == _route726
+          and _svc30[0].get("name") == "物资出门线上审批(测试)", _svc30[:1])
+
+    # 巡检配置：726 可保存/校验；旧配置缺 726 键时自动补默认
+    ok30, msg30 = _cc.save_section("services", {"726": {"display_name": "测试流程", "slow_ms": 5000,
+                                                         "enabled_check": True, "enabled_alert": True,
+                                                         "note": "演示", "in_daily_summary": True}})
+    _c30cfg = _cc.load_config()
+    check("726 巡检项配置可保存且生效",
+          ok30 and _c30cfg["services"]["726"]["display_name"] == "测试流程"
+          and _c30cfg["services"]["726"]["slow_ms"] == 5000, (ok30, msg30))
+    _stale30 = {"schema_version": 1,
+                "patrol": {"count": 1, "times": ["08:30"], "host_alert_enabled": False},
+                "services": {"db": {"display_name": "数据库", "enabled_check": True, "enabled_alert": True,
+                                    "slow_ms": 3000, "note": "", "in_daily_summary": True}},
+                "templates": {}}
+    with open(os.path.join(_p30, "stale.json"), "w", encoding="utf-8") as _f30:
+        json.dump(_stale30, _f30, ensure_ascii=False)
+    _cc._cache.clear()
+    _cc._cache.update({"key": None, "data": None})
+    _cc.CONFIG_FILE = os.path.join(_p30, "stale.json")
+    _stale_loaded = _cc.load_config()
+    check("旧配置文件缺 726 键时自动回落默认项且不报错",
+          _stale_loaded["services"]["726"]["display_name"] == "物资出门线上审批(测试)"
+          and _stale_loaded.get("_degraded") is False, _stale_loaded.get("_errors"))
+    _cc.CONFIG_FILE = os.path.join(_p30, "console_config.json")
+
+    # 告警状态机：726 连续失败可触发 trigger / 恢复 recover
+    def _res726(ok=True):
+        return {"db": {"ok": True, "ms": 1, "msg": "db", "code": None, "stage": "", "detail": "", "name": ""},
+                "apis": {"726": {"ok": ok, "ms": 5, "msg": "ok" if ok else "fail",
+                                 "code": None if ok else 207, "stage": "" if ok else "726.probe",
+                                 "name": "物资出门线上审批(测试)"}}}
+    _evt30 = _notify.evaluate_alerts(_res726(ok=False))
+    _trig30 = [e for e in _evt30 if e.get("event") == "trigger"]
+    check("726 连续失败触发告警且事件 service=726",
+          len(_trig30) == 1 and _trig30[0].get("service") == "726" and _trig30[0].get("code") == 207, _trig30)
+    _evt30r1 = _notify.evaluate_alerts(_res726(ok=True))
+    _evt30r2 = _notify.evaluate_alerts(_res726(ok=True))
+    check("726 连续成功恢复并写 recover 事件（仅首次恢复）",
+          any(e.get("event") == "recover" and e.get("service") == "726" for e in _evt30r1)
+          and not any(e.get("event") == "recover" for e in _evt30r2), (_evt30r1, _evt30r2))
+    check("告警状态文件含 726 且已复位 alerting=False",
+          ((_notify.load_state().get("services") or {}).get("726") or {}).get("alerting") is False,
+          (_notify.load_state().get("services") or {}).get("726"))
+finally:
+    _cc.CONFIG_FILE = _o30["cfg"]
+    _cc.BAK_FILE = _o30["bak"]
+    _cc.OPS_LOG_FILE = _o30["ops"]
+    _cc._cache.clear()
+    _cc._cache.update(_o30["cc_cache"])
+    _notify.ALERT_STATE_FILE = _o30["state"]
+    _notify.ALERTS_FILE = _o30["alerts"]
+    _notify.NOTIFY_LOG_FILE = _o30["notify_log"]
+    _notify._cfg.ALERT_FAIL_THRESHOLD = _o30["threshold"]
+    _notify._cfg.ALERT_COOLDOWN_SECONDS = _o30["cooldown"]
+    _notify._cfg.ALERT_RECOVER_THRESHOLD = _o30["recover"]
+    _notify._cfg.OA_MSG.clear()
+    _notify._cfg.OA_MSG.update(_o30["oa"])
+    _sh.rmtree(_p30, ignore_errors=True)
 
 print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))

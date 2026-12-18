@@ -6,7 +6,7 @@
 口径：
 - 按 response 2xx/4xx/5xx 分开计数，不含 /healthz /readyz /metrics 自身
   （探活每秒打一次会把真实流量指标淹没，单独用 uptime 看存活）。
-- generation 按 flow tag 分（719/720/724），404/503/500 都算失败，
+- generation 按 flow tag 分（719/720/724/726），404/503/500 都算失败，
   503 单独成行方便告警"库挂了"。
 - 计数进程级内存：gunicorn 4 worker 各数各的（prometheus 官方口径叫
   process 指标，本进程内口径足够自用告警；要全局聚合以后再换 multiprocess 模式）。

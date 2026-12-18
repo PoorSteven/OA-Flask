@@ -138,7 +138,7 @@ AI_DETECT_TOKEN=<同上或另一段>
 EXIT_SECRET_KEY=<另一段随机串>
 
 # H5 链接签名与过期。必须留空！
-# OA 是在表单里拼 /spa/H5/{exit|temp-exit|internal-exit}/{单号}.html 生成二维码的，
+# OA 是在表单里拼 /spa/H5/{exit|temp-exit|internal-exit|test-exit}/{单号}.html 生成二维码的，
 # 拼出来的地址不带 ?s=。填了密钥 => 全部扫码 403「缺少签名参数」。
 EXIT_H5_HMAC_SECRET=
 EXIT_PAGE_TTL_SECONDS=0
@@ -187,6 +187,8 @@ GRANT SELECT ON dbo.formtable_main_720     TO oaflask;
 GRANT SELECT ON dbo.formtable_main_720_dt1 TO oaflask;
 GRANT SELECT ON dbo.formtable_main_724     TO oaflask;
 GRANT SELECT ON dbo.formtable_main_724_dt1 TO oaflask;
+GRANT SELECT ON dbo.formtable_main_726     TO oaflask;
+GRANT SELECT ON dbo.formtable_main_726_dt1 TO oaflask;
 GRANT SELECT ON dbo.workflow_requestbase   TO oaflask;
 GRANT SELECT ON dbo.workflow_requestlog    TO oaflask;
 GRANT SELECT ON dbo.workflow_nodebase      TO oaflask;
@@ -208,7 +210,7 @@ venv/bin/python db_check.py
 它会登录并实测 `workflow_requestbase`、`hrmresource`。其余表在首次调接口时暴露 —— 漏授权表现为 **503 + `stage` 指向那一步**，日志里 SQL Server 报 `SELECT permission denied`。
 
 > 只给 `GRANT SELECT`，不要加 `db_datareader` 角色 —— 那个会连系统视图一起放开。
-> 新增第四个单据流程时，**必须同步补该表的 `GRANT SELECT`**，否则接口一上线就是 503。
+> 新增单据流程时，**必须同步补该表的 `GRANT SELECT`**，否则接口一上线就是 503。
 
 ### 三个必须想清楚的配置
 
@@ -216,7 +218,7 @@ venv/bin/python db_check.py
 任何能访问到 5000 端口（或经 Nginx 访问到域名）的人都能生成任意单据页，也能看后台 `/admin/login`。留空时启动会在 stderr 打一行警告，看到那行就当它是个待办。
 
 **② `EXIT_H5_HMAC_SECRET` 必须留空，填了全站扫码 403。**
-OA 生成二维码时是自己在表单里拼 `/spa/H5/{exit|temp-exit|internal-exit}/{单号}.html`，拼出来的地址不带 `?s=`；而签名校验一旦开启就是强制的，没带 `s` 一律 403。
+OA 生成二维码时是自己在表单里拼 `/spa/H5/{exit|temp-exit|internal-exit|test-exit}/{单号}.html`，拼出来的地址不带 `?s=`；而签名校验一旦开启就是强制的，没带 `s` 一律 403。
 
 - 想要访问控制 → 只能先改 OA：让它**原样存储 build 接口返回的整串 `url`**（含 `?s=`），再用这份 url 生成二维码。改完之后才能填密钥。
 - 改之前填密钥 = 门卫全部扫不开。启动时检测到密钥非空会打一行 stderr 警告，看到就当配置错了。
@@ -289,7 +291,7 @@ sudo systemctl status oa-permit-api
 chmod +x start.sh && ./start.sh
 ```
 
-脚本会先检查 `venv` 与 `.env` 是否存在，预建 `logs/` 与三个 H5 目录，再用固定参数拉起 gunicorn。可覆盖：`PORT=5001 WORKERS=4 ./start.sh`。
+脚本会先检查 `venv` 与 `.env` 是否存在，预建 `logs/` 与四个 H5 目录，再用固定参数拉起 gunicorn。可覆盖：`PORT=5001 WORKERS=4 ./start.sh`。
 
 > `python app.py` 也能跑，但那是 Flask dev server，**不能对外**。它默认绑 `127.0.0.1`；要让同网段手机连，才设 `EXIT_DEV_HOST=0.0.0.0`，且此时必须已经配了 `EXIT_PERMIT_API_TOKEN`。
 
@@ -346,7 +348,7 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST http://127.0.0.1:5000/api/exit-
 curl -I https://你的域名/spa/H5/exit/354583.html
 ```
 
-三个流程都要各验一次（719 / 720 / 724 用各自的路径与单号）。
+四个流程都要各验一次（719 / 720 / 724 / 726 用各自的路径与单号；726 为测试流程）。
 
 运维入口：
 
@@ -425,9 +427,9 @@ bash reload.sh          # 重启并自证 CORS 与鉴权是否真的生效
    ssh root@192.168.70.49 'rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html'
    ```
 
-## 健康探针（db + 三个 API）
+## 健康探针（db + 四个 API）
 
-`probe.py` 检查数据库连接和三个 build 接口（跑的是真实查询函数，所以 OA 升级
+`probe.py` 检查数据库连接和四个 build 接口（跑的是真实查询函数，所以 OA 升级
 改了字段名也能发现），结果写到 `logs/health.json`，日志页签 `/admin/login?tab=logs` 顶部
 以色块展示：绿=正常、黄=慢（≥3s）、红=异常（带错误码和处置建议、出错阶段）。
 

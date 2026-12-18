@@ -139,7 +139,7 @@ def check_flow(tag: str, name: str, table: str, query_fn) -> dict:
 
 
 def _svc_cfg() -> dict:
-    """R-13：读取巡检项明细配置（db/719/720/724）；读取失败回落默认，绝不抛出。"""
+    """R-13：读取巡检项明细配置（db + 注册表各流程 tag）；读取失败回落默认，绝不抛出。"""
     try:
         return _ccfg.load_config().get("services") or {}
     except Exception:
@@ -444,7 +444,7 @@ def get_health(force: bool = False) -> dict:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="数据库与三个 API 的健康探针")
+    ap = argparse.ArgumentParser(description="数据库与各注册 API 的健康探针")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出结果")
     ap.add_argument("--quiet", action="store_true", help="只输出结论，不打印明细")
     args = ap.parse_args()
