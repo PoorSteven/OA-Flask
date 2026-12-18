@@ -309,14 +309,14 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
    - 每日巡检次数 `count`：整数 1~24，默认 1；
    - 时间点 `times`：`HH:MM` 列表，数量必须等于 `count`，默认 `["08:30"]`；改次数时页面按 24h 均分给出建议时间点（如 2 次 → 08:30、20:30），允许手工逐个修改；同一时间点不可重复，保存时按时间升序；
    - 每到一个时间点后当天首轮探针发一条日报（沿用 R-03 去重机制，去重键由日期升级为 `日期@时间点`，默认单时间点行为与现网一致）；
-   - 探针采集间隔 `probe.interval_seconds` 只读展示（来自 `EXIT_PROBE_INTERVAL`，不在后台改，避免改后不生效的误解）。
+   - 探针采集间隔 `probe.interval_seconds` 只读展示（来自 `EXIT_PROBE_INTERVAL_SECONDS`，不在后台改，避免改后不生效的误解）。
 3. **巡检项明细（可编辑详细数据）**：对 `db`、`719 出门证`、`720 临时物资出门`、`724 内部物资出门` 四项各自提供一行/一卡编辑：
    - 可编辑字段：显示名称 `display_name`（≤30 字）、是否参与巡检 `enabled_check`、是否参与告警 `enabled_alert`、慢响应阈值 `slow_ms`（0~60000，超过在页面标黄）、说明备注 `note`（≤200 字）、是否计入每日摘要 `in_daily_summary`；
    - 只读展示字段：类型（DB / 流程查询）、主表名 `table`、路由/页面路径、超时配置来源（`.env`）、当前探针结果；
    - `db` 项只读展示 `server/port/database/user` 与口令特征（复用 R-05 脱敏口径），**不提供改库连接串入口**；
    - 边界：**不允许在后台编辑表名或自定义 SQL**（只读查询面保持由 `flows.py` 代码注册表决定，防止误改成写库或拖垮数据库）；停用巡检项只影响探针与告警聚合，不删流程、不影响业务接口。
 4. **生效方式**：配置写 `logs/console_config.json`（见 R-16），探针每轮开始读取（按文件 mtime 缓存），无需重启；配置缺失/损坏回落到默认值（四服务全启用、单时间点 08:30）。
-5. **安全**：全部字段服务端校验（类型、长度、枚举、范围），非法 400 且不写文件；页面渲染一律 `escape`；写操作走同源校验与管理员守门；变更写审计 `admin_ops.jsonl`（事件 `patrol_config`，记录变更键与新旧值摘要）。
+5. **安全**：全部字段服务端校验（类型、长度、枚举、范围），非法 400 且不写文件；页面渲染一律 `escape`；写操作走同源校验与管理员守门；变更写审计 `admin_ops.jsonl`（事件 **`config_save` / `config_reset` / `config_import`**，带 `section=patrol|services|templates` 与变更键名，不记旧值正文）。
 
 **落点文件**：`console_config.py`（新，R-16）、`probe.py`（多时间点日报 + 读取巡检项开关与阈值）、`console_admin.py`（`sub=patrol` 视图与保存路由）、`notify.py`（放行的服务集合）、`selftest.py`。
 
@@ -342,7 +342,7 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 | `alert_ack` | 人工确认通知（预留） | `【OA-Flask确认】{name} 已确认 · 操作人 {operator} · {ts}` | `name` `operator` `ts` |
 
 3. **变量规则**：变量占位符格式 `{key}`，仅允许 `[a-z_]{1,24}`；未知变量渲染时原样保留；值为空时替换为空串；`detail` 等长文本渲染前截断 300 字符并去除控制字符与换行（避免伪造多行消息）；变量映射由各发送点组装，模板不含逻辑判断。
-4. **保存校验**：单模板 ≤ 500 字符；至少含一个变量或文本非空（空白模板拒绝，改为恢复默认）；含 `{` 未闭合拒绝；保存前页面给出用示例数据渲染的预览（不发送）；「恢复默认」逐模板生效；所有保存/恢复写审计 `template_save` / `template_reset`（只记模板 id 与长度/摘要，不记正文）。
+4. **保存校验**：单模板 ≤ 500 字符；至少含一个变量或文本非空（空白模板拒绝，改为恢复默认）；含 `{` 未闭合拒绝；保存前页面给出用示例数据渲染的预览（不发送）；「恢复默认」逐模板生效（只写回该模板默认正文，不连带重置其它已自定义模板）；所有保存/恢复走 `console_config` 写审计 **`config_save` / `config_reset`**（只记 `section=templates`、模板 id 与长度，不记正文）。
 5. **热加载与容错**：`notify` 发送时按 R-16 读取模板（mtime 缓存），保存后即时生效、无需重启；配置缺失/损坏/模板非法时回落内置默认模板，发送不失败。
 6. **兼容**：默认模板输出与现网文案保持一致，升级不改现有消息观感；旧有 `format_alert_text(evt)` 保留签名，内部改为套模板。
 
@@ -372,7 +372,7 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 | 趋势 | 每轮探针把 `cpu/mem/disk` 追加 `logs/sys_metrics.jsonl`，滚动保留最近 2000 行 | 同左 | 近 24h 纯 SVG 折线 |
 
 3. **分级与容错**：<60% 正常（绿）、60%~80% 偏高（黄）、≥80% 告警（红）；磁盘剩余 <10% 标红；采集失败或平台不支持返回 `None` 并显示「—/暂无数据」，不影响大盘其余区块；采样结果进程内缓存 5 秒，避免 30s 轮询频繁读 `/proc`。
-4. **延伸（预留）**：巡检配置中提供 `host_alert_enabled`（默认 `0` 关闭），开启后 CPU/内存/磁盘任一超阈值连续 `EXIT_ALERT_FAIL_THRESHOLD` 轮即按服务名 `server` 走告警状态机（共用冷却期与恢复阈值），避免偶发尖峰误报。
+4. **延伸（预留）**：巡检配置中提供 `host_alert_enabled`（默认 `0` 关闭），开启后 CPU/内存/磁盘任一进入 `warn`（≥60%）或 `bad`（≥80% / 磁盘剩余 <10%）即视为失败，连续 `EXIT_ALERT_FAIL_THRESHOLD` 轮按服务名 `server` 走告警状态机（共用冷却期与恢复阈值），避免偶发尖峰误报。
 5. **安全**：只展示汇总数值，不暴露环境变量、进程命令行、数据库连接串、口令；主机名可按需隐藏（配置 `hide_hostname`，默认显示）。
 
 **落点文件**：`metrics.py` 或新 `sysmon.py`（单文件采集 + 缓存 + 磁盘/内存/CPU 读取）、`probe.py`（每轮追加 `sys_metrics.jsonl`）、`console_admin.py`（大盘卡片 + 设置页明细 + 数据接口 `system`）、`selftest.py`。
@@ -485,10 +485,10 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 | M3 | R-03（历史 + 日报，0.5d） | 两轮探针后有历史，日报去重生效 |
 | M4 ✅ 已完成 | R-07 ~ R-11（P2，按需，约 2d） | 每项验收标准逐条打勾；全量 377 PASS / 0 FAIL |
 | M5 | R-12（界面统一改版，1.5d） | 五页签 + 登录页新样式 200、浅/深主题可切、旧地址兼容、原断言更新后全过 |
-| M6 | R-16 配置存储 + R-13 巡检配置 + R-14 消息模板（1.8d） | 次数/时间点/巡检项/模板可保存即时生效、非法输入 400、恢复默认与审计通过 |
-| M7 | R-15 服务器运行状态看板（0.8d） | 大盘与设置页显示 CPU/内存/磁盘/进程，Windows 与 Linux 各手测一次 |
+| M6 | R-16 配置存储 + R-13 巡检配置 + R-14 消息模板（1.8d） | 次数/时间点/巡检项/模板可保存即时生效、非法输入 400、恢复默认与审计通过｜**已完成**：R-16 19 条 + R-13 40 条 + R-14 29 条，全量 471 PASS |
+| M7 ✅ 已完成 | R-15 服务器运行状态看板（0.8d） | 大盘与设置页显示 CPU/内存/磁盘/进程，Windows 与 Linux 各手测一次；selftest [29] 39 条，全量 510 PASS |
 
-每阶段结束统一跑：`python -m compileall -q app.py auth_admin.py console_admin.py probe.py notify.py` + `python selftest.py` 全过（当前 377 PASS / 0 FAIL） + `python probe.py`，并提交一次 git（一次提交一件事）。
+每阶段结束统一跑：`python -m compileall -q app.py auth_admin.py console_admin.py probe.py notify.py sysmon.py` + `python selftest.py` 全过（当前 510 PASS / 0 FAIL） + `python probe.py`，并提交一次 git（一次提交一件事）。
 
 **上线验收（人工）**：
 1. `.env` 填泛微接口参数，后台点「发送测试消息」，运维本人 OA 收到；
@@ -517,6 +517,12 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 | R-14 | `notify.py`、`probe.py` | `DEFAULT_TEMPLATES`、`render_template` | 默认文案回归、自定义模板生效、变量/长度校验、损坏回落 |
 | R-15 | 新 `sysmon.py`、`probe.py`、`console_admin.py` | 采集函数（可注入假数据） | 字段结构、阈值分色边界、异常兜底、`system` 字段无敏感信息 |
 | R-16 | 新 `console_config.py` | `load_config`、`save_section`、`import_config` | 白名单校验、原子写、mtime 缓存、坏 JSON 回落、导入导出往返 |
+| R-13（已完成） | `console_admin.py`（`_render_patrol`、`admin_patrol_*`）、`probe.py`（`_svc_cfg`/`_apply_conf`/`_disabled_result`/`_patrol_times`）、`notify.py`（`_alert_svc_cfg`/`_service_results`） | 路由 `/admin/alerts/patrol/{config,services,reset,import,export}`；子页 `?tab=alerts&sub=patrol`；去重键 `日期@时间点` | 页面与二级标签、计划校验 400、巡检项校验 400、停用项不跑探针且不告警、显示名/`slow_ms` 生效、多时间点日报去重与旧版兼容、恢复默认、导入导出、未登录/跨站守门（selftest [27] 40 条，全量 471 PASS） |
+| R-14（已完成） | `notify.py`（`_render_body`/`render_template`/`_tpl_body`/`_tpl_defaults`）、`console_admin.py`（`_render_templates`、`_tpl_preview`、`admin_templates_save`） | 路由 `/admin/alerts/templates/save`（`action=save/preview/reset`）；子页 `?tab=alerts&sub=templates` | 默认五模板渲染回归、未知变量原样保留、`detail` 截断 300 并去控制字符、自定义模板即时生效（测试/告警/摘要）、非法保存 400、预览不落盘不发送、逐模板恢复默认、损坏回落、未登录/跨站守门（selftest [28] 29 条，全量 471 PASS） |
+| R-15（已完成） | 新 `sysmon.py`（`collect`/`sample_*`/`append_metrics`/`read_metrics`）、`probe.py`（每轮追加趋势点 + `_evaluate_host_alerts`）、`notify.py`（`_service_results` 放行 `server`）、`console_admin.py`（`_system_data`/`_system_card_html`/`_system_trend_svg`/`_env_rows`） | 大盘「服务器状态（宿主机）」4 指标卡 + 24h 趋势 SVG；设置页「运行环境（只读）」；`/admin/console/data` 增 `system` | 阈值分级 59/60/80、磁盘剩余 <10% 标红、字段结构与类型、5s 缓存、`disk_usage` 桩数据、采集异常空结构且页面 200、`sys_metrics.jsonl` 2000 行截断与坏行跳过、`system` 无敏感字样、未登录数据接口 302、宿主机告警开关与 warn 级即告警/恢复（selftest [29] 39 条，全量 510 PASS） |
+| R-16（已完成） | `console_config.py` | `load_config`、`save_section`、`reset_section`、`export_config`、`import_config` | 白名单校验、原子写 + `.bak`、mtime 缓存、坏 JSON 回落、导入导出往返、审计 `config_save`/`config_reset`/`config_import`（selftest [26] 19 条，全量 402 PASS） |
+
+> 审计口径说明：R-13/R-14 全部写入统一走 `console_config`，审计事件为 `config_save`（带 `section=patrol|services|templates` 与 `keys`，不记模板正文）/ `config_reset`（单分区或逐模板恢复）/ `config_import`；不再单独建 `patrol_config`、`template_save/template_reset` 事件名。
 
 ---
 
@@ -529,6 +535,7 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 4. 探针每日摘要推送时间（默认 08:30 是否合适）。
 
 ### 10.1.1 v1.1（R-12 ~ R-16）待确认
+> 已确认（2026-12-18，按最稳妥口径）：1) 只改后台控制台，业务页 `templates/*.html` 不动；2) 每日巡检保持 08:30 单次；3) 宿主机阈值 60%/80%、磁盘剩余 10%，`host_alert_enabled` 默认关闭；4) 巡检项显示名沿用现网叫法。
 1. 参考平台视觉对齐范围：仅后台运维控制台，还是业务页（`templates/*.html` 出门证页面）也同步换肤？（建议先只改后台，业务页单独排期）
 2. 每日巡检默认时间点：保留 08:30 单次，还是上线即启用 2 次（如 08:30 / 20:30）？巡检次数过多会带来多条 OA 日报。
 3. 宿主机阈值：CPU/内存/磁盘告警线是否沿用 60%/80% 与剩余 10%，默认是否关闭 `host_alert_enabled`（上线先观察一周再开）？

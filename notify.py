@@ -35,6 +35,7 @@ import base64
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -305,6 +306,7 @@ def notify_alert_event(evt: dict) -> bool:
         text = format_alert_text(evt)
         head = {"trigger": "【OA-Flask告警】", "recover": "【OA-Flask恢复】", "ack": "【OA-Flask确认】"}.get(
             evt.get("event") or "", "【OA-Flask】") + str(evt.get("name") or evt.get("service") or "服务")
+        # 标题沿用现网前缀，正文走 R-14 模板
         if send_oa_message(text, head):
             return True
         return send_webhook(text)
@@ -313,10 +315,79 @@ def notify_alert_event(evt: dict) -> bool:
         return False
 
 
+# ------------------------------------------------------------------ 文案模板（R-14）
+_TPL_VAR = re.compile(r"\{([a-z_]{1,24})\}")
+_TPL_CTRL = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _tpl_defaults() -> dict:
+    """内置默认模板（与现网文案逐字一致）；配置模块不可用时也能发消息。"""
+    try:
+        from console_config import DEFAULT_TEMPLATES
+        return dict(DEFAULT_TEMPLATES)
+    except Exception:
+        return {
+            "test": "【OA-Flask测试】运维后台测试消息 · {stamp}",
+            "daily_summary": "【OA-Flask巡检】{date} · {ok_count}/{total} 服务正常 · 近24h调用 {calls} 次（失败 {fails}）· 错误 Top：{err_top}",
+            "alert_trigger": "【OA-Flask告警】{name} 连续失败 · 错误码{code} · 阶段{stage} · {ts}\n{detail}",
+            "alert_recover": "【OA-Flask恢复】{name} 已恢复 · {ts}",
+            "alert_ack": "【OA-Flask确认】{name} 已确认 · 操作人 {operator} · {ts}",
+        }
+
+
+def _tpl_body(tpl_id: str) -> str:
+    """取模板正文：配置里有就用配置的，读取失败/缺失回落默认；非法正文回落默认。"""
+    d = _tpl_defaults()
+    default = d.get(tpl_id, "")
+    try:
+        from console_config import load_config, _valid_template
+        cfg = (load_config().get("templates") or {}).get(tpl_id)
+        if isinstance(cfg, str) and _valid_template(cfg)[0]:
+            return cfg
+    except Exception:
+        pass
+    return default
+
+
+def _render_body(body: str, vars_map: dict) -> str:
+    """按给定正文渲染（R-13/R-14 后台预览与发送共用同一套变量规则）。"""
+    vals = {}
+    for k, v in (vars_map or {}).items():
+        txt = "" if v is None else str(v)
+        txt = _TPL_CTRL.sub(" ", txt).strip()
+        if k == "detail":
+            txt = txt[:300]
+        vals[str(k)] = txt
+
+    def _sub(m):
+        k = m.group(1)
+        return vals[k] if k in vals else m.group(0)
+
+    return _TPL_VAR.sub(_sub, body or "")
+
+
+def render_template(tpl_id: str, vars_map: dict) -> str:
+    """渲染模板：{key} 白名单变量（a-z_ 1~24），未知变量原样保留，空值替空串。
+
+    detail 类长文本截断 300 字并去控制字符/换行，避免伪造多行 OA 消息。
+    """
+    return _render_body(_tpl_body(tpl_id), vars_map)
+
+
 # ------------------------------------------------------------------ 文案
 def format_alert_text(evt: dict) -> str:
     name = evt.get("name") or evt.get("service") or "服务"
     event = evt.get("event") or "trigger"
+    ts = evt.get("ts") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = ts[5:16] if len(ts) >= 16 else ts
+    vars_map = {
+        "name": name, "code": evt.get("code") or "", "stage": evt.get("stage") or "",
+        "ts": ts, "detail": evt.get("detail") or evt.get("msg") or "",
+        "operator": evt.get("operator") or "",
+    }
+    tpl_id = {"trigger": "alert_trigger", "recover": "alert_recover", "ack": "alert_ack"}.get(event, "")
+    if tpl_id:
+        return render_template(tpl_id, vars_map)
     head = {"trigger": "【OA-Flask告警】", "recover": "【OA-Flask恢复】", "ack": "【OA-Flask确认】"}.get(event, "【OA-Flask】")
     parts = [f"{head}{name}"]
     if event == "recover":
@@ -327,8 +398,7 @@ def format_alert_text(evt: dict) -> str:
         parts.append(f"错误码{evt['code']}")
     if evt.get("stage"):
         parts.append(f"阶段{evt['stage']}")
-    ts = evt.get("ts") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    parts.append(ts[5:16] if len(ts) >= 16 else ts)
+    parts.append(ts)
     tail = str(evt.get("detail") or evt.get("msg") or "").strip()
     text = " · ".join(p for p in parts if p)
     return f"{text}\n{tail[:300]}" if tail else text
@@ -337,7 +407,10 @@ def format_alert_text(evt: dict) -> str:
 def send_test_message() -> tuple:
     """后台『发送测试消息』：返回 (ok, 可读说明)。R-11：OA 发不出去时自动走备用 Webhook 兜底。"""
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    text = f"【OA-Flask测试】运维后台测试消息 · {stamp}"
+    try:
+        text = render_template("test", {"stamp": stamp})
+    except Exception:
+        text = f"【OA-Flask测试】运维后台测试消息 · {stamp}"
     has_hook = bool(_cfg.ALERT_WEBHOOK_URL)
     if not _oa().get("enabled"):
         if has_hook:
@@ -406,16 +479,37 @@ def _append_alert(entry: dict) -> None:
 
 
 # ------------------------------------------------------------------ 状态机（R-02）
+def _alert_svc_cfg() -> dict:
+    """R-13：告警侧巡检项配置（enabled_alert）；读取失败回落默认，绝不抛出。"""
+    try:
+        from console_config import load_config, DEFAULT_SERVICES
+        got = load_config().get("services") or {}
+        return {k: (got.get(k) or DEFAULT_SERVICES.get(k) or {}) for k in ("db", "719", "720", "724")}
+    except Exception:
+        return {}
+
+
 def _service_results(result: dict) -> list:
-    """把一轮探针结果摊平成 [(service, name, r), ...]：db + 每个 API。"""
+    """把一轮探针结果摊平成 [(service, name, r), ...]：db + 每个 API。
+
+    R-13：`enabled_alert=False` 的巡检项不进告警状态机（只停告警，不影响巡检与业务）；
+    已停用巡检（disabled）的项同样不告警。
+    """
+    scfg = _alert_svc_cfg()
     out = []
     db = (result or {}).get("db") or {}
-    if db:
-        out.append(("db", "数据库", db))
+    if db and db.get("disabled"):
+        db = {}
+    if db and (scfg.get("db") or {}).get("enabled_alert", True) is not False:
+        out.append(("db", db.get("name") or "数据库", db))
         # 库挂了时各 API 探针必然一起失败，全部告警会刷 3 条重复消息；只留 db 一条
         if not db.get("ok"):
             return out
     apis = (result or {}).get("apis") or {}
+    # R-15：宿主机项 server 不属于巡检项配置，直接放行（开关由 host_alert_enabled 控制）
+    host = apis.get("server") if isinstance(apis.get("server"), dict) else None
+    if host is not None:
+        out.append(("server", host.get("name") or "server", host))
     flow_names = {}
     try:
         from flows import FLOWS as _FLOWS
@@ -423,8 +517,13 @@ def _service_results(result: dict) -> list:
     except Exception:
         pass
     for tag, r in apis.items():
-        name = (r or {}).get("name") or flow_names.get(tag) or tag
-        out.append((tag, name, r or {}))
+        r = r or {}
+        if r.get("disabled"):
+            continue
+        if (scfg.get(tag) or {}).get("enabled_alert", True) is False:
+            continue
+        name = r.get("name") or flow_names.get(tag) or tag
+        out.append((tag, name, r))
     return out
 
 

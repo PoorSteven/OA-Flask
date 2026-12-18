@@ -20,6 +20,7 @@ import os
 import time
 from datetime import datetime
 
+import console_config as _ccfg
 from config import BASE_DIR, SQLSERVER_CONFIG
 from db import DbError, get_db_connection
 from db_check import ERROR_HINTS, extract_error_code
@@ -137,17 +138,54 @@ def check_flow(tag: str, name: str, table: str, query_fn) -> dict:
                        requestid=str(rid), **_classify(e))
 
 
+def _svc_cfg() -> dict:
+    """R-13：读取巡检项明细配置（db/719/720/724）；读取失败回落默认，绝不抛出。"""
+    try:
+        return _ccfg.load_config().get("services") or {}
+    except Exception:
+        return {}
+
+
+def _apply_conf(r: dict, c: dict, name: str) -> dict:
+    """套用巡检项配置：显示名、慢阈值；停用巡检时不跑查询，结果标 disabled。"""
+    c = c or {}
+    r = dict(r)
+    r["name"] = (c.get("display_name") or name or "").strip() or name
+    try:
+        slow_ms = int(c.get("slow_ms", SLOW_MS))
+    except (TypeError, ValueError):
+        slow_ms = SLOW_MS
+    r["slow"] = bool(r.get("ok") and int(r.get("ms") or 0) >= slow_ms)
+    r["slow_ms"] = slow_ms
+    return r
+
+
+def _disabled_result(name: str, c: dict) -> dict:
+    return _result(True, 0, "已停用巡检（后台巡检配置关闭）", disabled=True,
+                   name=((c or {}).get("display_name") or name or "").strip() or name,
+                   slow_ms=int((c or {}).get("slow_ms", SLOW_MS) or 0))
+
+
 def run_checks() -> dict:
     """跑全部探针并落盘。任何单个探针失败都不影响其它探针出结果。"""
     t0 = time.perf_counter()
-    db = check_db()
+    svcs = _svc_cfg()
+    db_c = svcs.get("db") or {}
+    if db_c.get("enabled_check", True):
+        db = _apply_conf(check_db(), db_c, "数据库")
+    else:
+        db = _disabled_result("数据库", db_c)
     apis = {}
     for tag, name, table, fn in FLOWS:
+        c = svcs.get(tag) or {}
         try:
-            apis[tag] = dict(check_flow(tag, name, table, fn), name=name)
+            if c.get("enabled_check", True):
+                apis[tag] = _apply_conf(check_flow(tag, name, table, fn), c, name)
+            else:
+                apis[tag] = _disabled_result(name, c)
         except Exception as e:  # 探针自己不能崩
             logger.exception("探针 %s 异常", tag)
-            apis[tag] = _result(False, 0, "探针自身异常", name=name, **_classify(e))
+            apis[tag] = _apply_conf(_result(False, 0, "探针自身异常", **_classify(e)), c, name)
 
     data = {
         "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -163,6 +201,15 @@ def run_checks() -> dict:
         _append_history(data)
     except Exception:
         logger.exception("写探针历史失败（忽略，探针结果已落盘）")
+    # R-15：每轮追加宿主机趋势点（失败不影响探针）
+    try:
+        import sysmon
+
+        sample = sysmon.collect()
+        sysmon.append_metrics(sample)
+        _evaluate_host_alerts(sample)
+    except Exception:
+        logger.exception("宿主机指标采集/告警失败（忽略）")
     # R-02 告警状态机：落盘后再推进（告警发不出去/状态文件写失败都不能影响探针本身）
     try:
         from notify import evaluate_alerts
@@ -177,6 +224,37 @@ def run_checks() -> dict:
         logger.exception("每日巡检摘要失败（忽略）")
     return data
 
+def _evaluate_host_alerts(sample: dict) -> None:
+    """R-15 延伸：宿主机阈值告警（默认关）。开启后 CPU/内存/磁盘任一进入 warn（>=60%）
+    或 bad（>=80% / 磁盘剩余<10%）即视为失败，以服务名 server 复用现有告警状态机
+    （同一阈值失败次数、冷却期、恢复阈值）。
+    """
+    if not (sample or {}).get("host_alert_enabled"):
+        return
+    lv = (sample or {}).get("levels") or {}
+    bad = []
+    if lv.get("cpu") in ("warn", "bad"):
+        bad.append(f"CPU {sample['cpu'].get('percent')}%")
+    if lv.get("mem") in ("warn", "bad"):
+        bad.append(f"内存 {sample['mem'].get('percent')}%")
+    if lv.get("disk") in ("warn", "bad"):
+        for d in sample.get("disks") or []:
+            if d.get("level") in ("warn", "bad"):
+                bad.append(f"{d.get('name')} 剩余 {d.get('free_percent')}%" if d.get("low")
+                           else f"{d.get('name')} 已用 {d.get('percent')}%")
+    name = (sample.get("proc") or {}).get("hostname") or "server"
+    r = {"ok": not bad, "ms": 0, "name": name,
+         "msg": ("、".join(bad) + " 超过阈值") if bad else "宿主机指标正常",
+         "slow": False, "code": 500 if bad else None, "hint": "",
+         "stage": "host.metrics" if bad else "", "detail": ""}
+    try:
+        from notify import evaluate_alerts
+
+        evaluate_alerts({"db": {}, "apis": {"server": r}})
+    except Exception:
+        logger.exception("宿主机告警评估失败（忽略）")
+
+
 # ------------------------------------------------------------------ R-03 历史与日报
 def _history_entry(data: dict) -> dict:
     apis = data.get("apis") or {}
@@ -185,7 +263,8 @@ def _history_entry(data: dict) -> dict:
         "all_ok": bool(data.get("all_ok")),
         "db_ok": bool((data.get("db") or {}).get("ok")),
         "apis": [{"tag": t, "ok": bool((r or {}).get("ok")),
-                  "ms": (r or {}).get("ms"), "code": (r or {}).get("code")}
+                  "ms": (r or {}).get("ms"), "code": (r or {}).get("code"),
+                  "disabled": bool((r or {}).get("disabled"))}
                  for t, r in apis.items()],
     }
 
@@ -223,10 +302,12 @@ def read_history(limit: int = 10) -> list:
     return out
 
 def _summary_text(data: dict) -> str:
-    """每日巡检摘要文案：日期 · 正常服务数 · 近24h调用 · 错误 Top。"""
-    apis = data.get("apis") or {}
-    total = 1 + len(apis)
-    ok_n = (1 if (data.get("db") or {}).get("ok") else 0) + sum(1 for r in apis.values() if (r or {}).get("ok"))
+    """每日巡检摘要文案：日期 · 正常服务数 · 近24h调用 · 错误 Top（R-14 走模板）。"""
+    apis = {t: r for t, r in (data.get("apis") or {}).items() if not (r or {}).get("disabled")}
+    db_r = data.get("db") or {}
+    db_on = not db_r.get("disabled")
+    total = (1 if db_on else 0) + len(apis)
+    ok_n = (1 if (db_on and db_r.get("ok")) else 0) + sum(1 for r in apis.values() if (r or {}).get("ok"))
     day = (data.get("checked_at") or "")[5:10]
     calls, fails, err_top = 0, 0, ""
     try:
@@ -243,33 +324,67 @@ def _summary_text(data: dict) -> str:
         err_top = "、".join(f"{c}×{n}" for c, n in sorted(cnt.items(), key=lambda x: -x[1])[:3]) or "无"
     except Exception:
         pass
-    return (f"【OA-Flask巡检】{day} · {ok_n}/{total} 服务正常 · 近24h调用 {calls} 次"
-            f"（失败 {fails}）· 错误 Top：{err_top}")
+    try:
+        from notify import render_template
 
-def _maybe_daily_summary(data: dict) -> bool:
-    """跨过 EXIT_PROBE_DAILY_SUMMARY_AT 后当天首轮探针发一条摘要，每天最多一条。"""
+        return render_template("daily_summary", {
+            "date": day, "ok_count": str(ok_n), "total": str(total),
+            "calls": str(calls), "fails": str(fails), "err_top": err_top,
+        })
+    except Exception:
+        return (f"【OA-Flask巡检】{day} · {ok_n}/{total} 服务正常 · 近24h调用 {calls} 次"
+                f"（失败 {fails}）· 错误 Top：{err_top}")
+
+def _patrol_times() -> list:
+    """当天巡检时间点列表 [(hh, mm, "HH:MM"), ...] 升序。
+
+    配置中心（logs/console_config.json）存在时以 patrol.times 为准（R-13 可编辑多次）；
+    文件不存在时回落 .env 的 EXIT_PROBE_DAILY_SUMMARY_AT 单时间点（升级前行为不变）。
+    """
     import config as _c
 
-    at = str(getattr(_c, "PROBE_DAILY_SUMMARY_AT", "") or "").strip()
-    if not at:
-        return False
-    try:
-        hh, mm = [int(x) for x in at.split(":")[:2]]
-    except ValueError:
+    times = []
+    if os.path.exists(_ccfg.CONFIG_FILE):
+        times = list((_ccfg.load_config().get("patrol") or {}).get("times") or [])
+    else:
+        at = str(getattr(_c, "PROBE_DAILY_SUMMARY_AT", "") or "").strip()
+        times = [at] if at else []
+    out = []
+    for t in times:
+        try:
+            hh, mm = [int(x) for x in str(t).split(":")[:2]]
+        except ValueError:
+            continue
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            out.append((hh, mm, f"{hh:02d}:{mm:02d}"))
+    return sorted(set(out))
+
+
+def _maybe_daily_summary(data: dict) -> bool:
+    """跨过当天最近一个巡检时间点后发一条摘要；去重键 日期@时间点，一天每个时间点最多一条。"""
+    times = _patrol_times()
+    if not times:
         return False
     now = datetime.now()
-    if (now.hour, now.minute) < (hh, mm):
+    due = [t for t in times if (now.hour, now.minute) >= (t[0], t[1])]
+    if not due:
         return False
+    slot = due[-1][2]
     today = now.strftime("%Y-%m-%d")
+    key = f"{today}@{slot}"
     from notify import _LOCK, _save_state, load_state, send_oa_message
 
     with _LOCK:
         state = load_state()
         if state.get("last_daily_summary_date") == today:
-            return False
+            if not state.get("last_daily_summary_slot"):
+                return False          # 旧版只记日期：视为当天已发
+            if state.get("last_daily_summary_slot") == key:
+                return False
         if not send_oa_message(_summary_text(data), "OA-Flask 每日巡检摘要"):
             return False
         state["last_daily_summary_date"] = today
+        state["last_daily_summary_slot"] = key
         _save_state(state)
     return True
 

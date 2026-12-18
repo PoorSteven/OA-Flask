@@ -322,7 +322,9 @@ _AUDIT_EVENT_LABEL = {"login": "登录", "logout": "退出", "change_token": "�
                       "alert_test": "测试消息", "alert_ack": "确认告警",
                       "cache_clean": "清空缓存", "cache_clean_denied": "清空缓存（被拒）",
                       "try_run": "试跑一次", "try_run_failed": "试跑一次（失败）", "try_run_denied": "试跑一次（被拒）",
-                      "alert_config": "修改告警配置"}
+                      "alert_config": "修改告警配置",
+                      "config_save": "保存后台配置", "config_reset": "恢复默认配置",
+                      "config_import": "导入后台配置"}
 _AUDIT_DETAIL_LABEL = {
     "ok": "成功",
     "bad_token": "口令错误",
@@ -577,8 +579,132 @@ def _build_dashboard_data() -> dict:
         "events": stats["events"],
         "metrics": {"generation": gen_total, "generation_failed": gen_failed},
         "history": _history_summary(),
+        "system": _system_data(),
         "window_hours": _WINDOW_HOURS,
     }
+
+
+def _system_data() -> dict:
+    """R-15：宿主机运行状态（异常回落空结构；不含任何口令/环境变量/命令行）。"""
+    try:
+        import sysmon
+
+        d = sysmon.collect()
+        rows = sysmon.read_metrics(24)
+        if len(rows) > 240:                      # 2000 点全量塞进 30s 轮询 JSON 太重，等距降采样
+            step = len(rows) / 240.0
+            rows = [rows[int(i * step)] for i in range(240)]
+        d["trend"] = rows
+    except Exception:
+        d = {"ok": False, "cpu": {"percent": None, "cores": None, "level": "na"},
+             "load": None, "mem": {"total_gb": None, "used_gb": None, "percent": None, "level": "na"},
+             "disks": [], "proc": {}, "logs": {}, "levels": {}, "trend": [],
+             "host_alert_enabled": False}
+    d.pop("ts", None)
+    return d
+
+
+def _pct_txt(v) -> str:
+    return f"{v}%" if v is not None else "—"
+
+
+def _system_trend_svg(rows: list) -> str:
+    """近 24h CPU/内存/磁盘使用率折线（纯 SVG）。无数据返回空串。"""
+    if not rows:
+        return ""
+    W, H, pl, pb, pt = 640, 150, 34, 18, 8
+    ph = H - pb - pt
+    n = len(rows)
+    def _x(i):
+        return pl + (W - pl - 6) * (i / max(n - 1, 1))
+    def _y(v):
+        return pt + ph * (1 - min(100.0, max(0.0, float(v))) / 100.0)
+    grid = []
+    for g in (0, 50, 100):
+        y = _y(g)
+        grid.append(f'<line x1="{pl}" y1="{y:.1f}" x2="{W - 4}" y2="{y:.1f}" class="grid-line" stroke-width="1"/>'
+                    f'<text x="{pl - 4}" y="{y + 3:.1f}" class="axis-tx" text-anchor="end">{g}</text>')
+    lines = []
+    for key, cls in (("cpu", "ln-cpu"), ("mem", "ln-mem"), ("disk", "ln-disk")):
+        pts = [(i, r.get(key)) for i, r in enumerate(rows) if r.get(key) is not None]
+        if len(pts) < 1:
+            continue
+        if len(pts) == 1:
+            x, v = _x(pts[0][0]), pts[0][1]
+            lines.append(f'<circle cx="{x:.1f}" cy="{_y(v):.1f}" r="2.5" class="{cls}"/>')
+        else:
+            dstr = " ".join(f'{"M" if k == 0 else "L"}{_x(i):.1f},{_y(v):.1f}' for k, (i, v) in enumerate(pts))
+            lines.append(f'<path d="{dstr}" class="spark {cls}" fill="none" stroke-width="1.8"/>')
+    return (f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="近24小时宿主机使用率趋势">'
+            f'{"".join(grid)}{"".join(lines)}</svg>')
+
+
+def _system_card_html(data: dict) -> str:
+    """大盘「服务器状态」卡片：4 个指标卡 + 进程/日志摘要 + 近 24h 趋势。"""
+    sysd = data.get("system") or {}
+    cpu = sysd.get("cpu") or {}
+    mem = sysd.get("mem") or {}
+    proc = sysd.get("proc") or {}
+    logs = sysd.get("logs") or {}
+    lv = sysd.get("levels") or {}
+    def _cls(k):
+        return {"ok": "ok", "warn": "warn", "bad": "bad"}.get(lv.get(k) or "", "muted")
+    def _lab(k):
+        return {"ok": "正常", "warn": "偏高", "bad": "告警"}.get(lv.get(k) or "", "—")
+    disks = sysd.get("disks") or []
+    if disks:
+        d_lines = []
+        for d in disks:
+            mark = "bad" if d.get("low") else (d.get("level") if d.get("level") in ("ok", "warn", "bad") else "muted")
+            extra = f' · 剩余 {escape(str(d.get("free_percent")))}%' if d.get("free_percent") is not None else ""
+            d_lines.append(
+                f'<div class="sysd"><span>{escape(str(d.get("name") or "磁盘"))} '
+                f'<b class="{mark}">{_pct_txt(d.get("percent"))}</b>{escape(extra)}'
+                f' <span class="muted">{escape(str(d.get("used_gb") if d.get("used_gb") is not None else "—"))}'
+                f'/{escape(str(d.get("total_gb") if d.get("total_gb") is not None else "—"))} GB</span></span></div>')
+        disks_html = "".join(d_lines)
+    else:
+        disks_html = '<div class="sysd"><span class="muted">暂无数据</span></div>'
+    load = sysd.get("load")
+    if isinstance(load, dict):
+        load_txt = f'{load.get("avg1")} / {load.get("avg5")} / {load.get("avg15")}'
+    else:
+        load_txt = "不支持"
+    cores = cpu.get("cores")
+    cpu_d = f'{"%d 核" % cores if cores else "—"} · 1/5/15 负载 {escape(load_txt)}'
+    mem_d = (f'{mem.get("used_gb")} / {mem.get("total_gb")} GB' if mem.get("total_gb") is not None else "暂无数据")
+    disk_worst = max((d.get("percent") for d in disks if d.get("percent") is not None), default=None)
+    proc_txt = (f'PID {escape(str(proc.get("pid") or "—"))} · Python {escape(str(proc.get("python") or "—"))}'
+                f' · 线程 {escape(str(proc.get("threads") if proc.get("threads") is not None else "—"))}'
+                f' · RSS {escape(str(proc.get("rss_mb") if proc.get("rss_mb") is not None else "N/A"))} MB'
+                f' · 运行 {escape(str(proc.get("uptime_text") or "—"))}')
+    host_txt = f'{proc.get("hostname") or "—"} · {proc.get("platform") or "—"}'
+    log_txt = (f'日志目录 {escape(str(logs.get("total_mb") if logs.get("total_mb") is not None else "—"))} MB'
+               f' · {escape(str(logs.get("files") if logs.get("files") is not None else "—"))} 个文件'
+               f' · 最大 {escape(str(logs.get("largest") or "—"))}')
+    trend = _system_trend_svg(sysd.get("trend") or [])
+    trend_html = (
+        f'<div class="card chart" style="margin-top:14px"><h3>近 24 小时宿主机使用率趋势 '
+        f'<span class="legend"><span class="dot blue"></span>CPU　<span class="dot green"></span>内存　<span class="dot amber"></span>磁盘</span></h3>{trend}'
+        f'<p class="hint" style="margin:6px 0 0">每轮探针追加一个采样点（logs/sys_metrics.jsonl，滚动保留 2000 行）。</p></div>'
+    ) if trend else ""
+    alert_note = ('宿主机阈值告警：<b class="ok">已开启</b>（CPU/内存/磁盘 ≥60% 或磁盘剩余 <10% 连续达阈值即告警，服务名 server）'
+                  if sysd.get("host_alert_enabled") else '宿主机阈值告警：未开启（可在「告警 → 巡检配置」中打开）')
+    return f"""
+<div class="card" style="margin-top:16px"><h3>服务器状态（宿主机）</h3>
+  <div class="sysgrid">
+    <div class="kpi"><div class="k">CPU 使用率 <span class="muted">· {_lab("cpu")}</span></div>
+      <div class="v {_cls("cpu")}">{_pct_txt(cpu.get("percent"))}</div><div class="d">{cpu_d}</div></div>
+    <div class="kpi"><div class="k">内存使用率 <span class="muted">· {_lab("mem")}</span></div>
+      <div class="v {_cls("mem")}">{_pct_txt(mem.get("percent"))}</div><div class="d">{escape(mem_d)}</div></div>
+    <div class="kpi"><div class="k">磁盘使用率 <span class="muted">· {_lab("disk")}</span></div>
+      <div class="v {_cls("disk")}">{_pct_txt(disk_worst)}</div><div class="d">{disks_html}</div></div>
+    <div class="kpi"><div class="k">进程</div>
+      <div class="v" style="font-size:19px">{escape(str(proc.get("uptime_text") or "—"))}</div><div class="d">{proc_txt}</div></div>
+  </div>
+  <p class="hint" style="margin:10px 0 0">主机 {escape(host_txt)} · {escape(log_txt)}</p>
+  <p class="hint" style="margin:4px 0 0">{alert_note}</p>
+</div>{trend_html}"""
 
 
 # ============================ 页面渲染（统一外壳） ============================
@@ -586,86 +712,141 @@ def _build_dashboard_data() -> dict:
 _TAB_LABEL = {"dash": "大盘", "services": "服务目录", "logs": "日志审计", "alerts": "告警", "settings": "系统设置"}
 
 _CSS = """
-:root{--bg:#070c18;--bg2:#0c1426;--panel:rgba(15,24,44,.92);--line:rgba(120,160,220,.16);--line2:rgba(120,160,220,.28);--tx:#e6edf9;--muted:#8ba1c2;--dim:#5f7698;--acc:#38bdf8;--acc2:#22d3ee;--ok:#34d399;--warn:#fbbf24;--bad:#f87171;--mono:ui-monospace,"SFMono-Regular",Consolas,"JetBrains Mono",Menlo,monospace}
+:root{
+  --primary:#2563eb;--primary-hover:#1d4ed8;--primary-pressed:#1e40af;--primary-soft:#eff6ff;--primary-border:#bfdbfe;--primary-ring:rgba(37,99,235,.16);
+  --acc:#2563eb;--acc2:#38bdf8;
+  --bg:#f5f5f7;--surface:#ffffff;--surface-2:#fbfbfd;--tx:#1d1d1f;--tx2:#3a3a3d;--muted:#6e6e73;--dim:#86868b;
+  --line:#d2d2d7;--line-soft:#e8e8ed;--card-border:#eceff4;--card-hover-shadow:0 8px 24px rgba(15,23,42,.06);
+  --ok:#16a34a;--ok-soft:#dcfce7;--ok-border:#86efac;
+  --warn:#b45309;--warn-soft:#fef3c7;--warn-border:#fcd34d;
+  --bad:#dc2626;--bad-soft:#fee2e2;--bad-border:#fca5a5;
+  --gray:#64748b;--gray-soft:#f1f5f9;--gray-border:#cbd5e1;
+  --banner-tx:#78350f;--banner-btn-bg:#f59e0b;
+  --radius-sm:8px;--radius:12px;--radius-md:16px;--radius-lg:18px;
+  --shadow-sm:0 1px 2px rgba(15,23,42,.05);--shadow-md:0 4px 12px rgba(15,23,42,.07);--shadow-lg:0 8px 24px rgba(15,23,42,.08);
+  --grad-bar:linear-gradient(180deg,#2563eb,#38bdf8);
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"JetBrains Mono",Menlo,monospace;
+  --sidebar-w:220px;--sidebar-cw:64px
+}
+[data-theme="dark"]{
+  --bg:#1c1c1e;--surface:#2c2c2e;--surface-2:#262628;--tx:#f5f5f7;--tx2:#e3e3e5;--muted:#a1a1a6;--dim:#8e8e93;
+  --line:#3a3a3c;--line-soft:#38383a;--card-border:#3a3a3c;--card-hover-shadow:0 8px 24px rgba(0,0,0,.5);
+  --primary-soft:rgba(37,99,235,.2);--primary-border:rgba(96,165,250,.42);
+  --ok:#4ade80;--ok-soft:rgba(34,197,94,.16);--ok-border:rgba(74,222,128,.4);
+  --warn:#fbbf24;--warn-soft:rgba(245,158,11,.16);--warn-border:rgba(251,191,36,.4);
+  --bad:#f87171;--bad-soft:rgba(239,68,68,.16);--bad-border:rgba(248,113,113,.42);
+  --gray:#94a3b8;--gray-soft:rgba(148,163,184,.14);--gray-border:rgba(148,163,184,.32);
+  --banner-tx:#fde68a;
+  --shadow-sm:0 1px 2px rgba(0,0,0,.4);--shadow-md:0 4px 14px rgba(0,0,0,.45);--shadow-lg:0 10px 28px rgba(0,0,0,.5)
+}
 *{box-sizing:border-box}
-html{color-scheme:dark}
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--tx);background:var(--bg);background-image:radial-gradient(1100px 520px at 12% -8%,rgba(56,189,248,.16),transparent 60%),radial-gradient(900px 460px at 92% 0%,rgba(129,140,248,.13),transparent 62%),linear-gradient(180deg,#070c18,#0a1224 55%,#070c18);background-attachment:fixed;min-height:100vh;line-height:1.55}
-body::before{content:"";position:fixed;inset:0;pointer-events:none;background-image:linear-gradient(rgba(120,160,220,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(120,160,220,.045) 1px,transparent 1px);background-size:44px 44px;mask-image:linear-gradient(180deg,rgba(0,0,0,.9),transparent 78%);z-index:0}
-body>*{position:relative;z-index:1}
-a{color:var(--acc);text-decoration:none}
-a:hover{color:#7dd3fc}
-.topbar{position:sticky;top:0;z-index:10;background:rgba(7,12,24,.82);backdrop-filter:blur(14px);border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding:14px 24px}
-.brand{font-weight:700;font-size:16px;letter-spacing:.3px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-.brand::before{content:"OA";display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:9px;font:800 13px/1 var(--mono);letter-spacing:.5px;color:#04121f;background:linear-gradient(135deg,#38bdf8,#22d3ee 55%,#818cf8);box-shadow:0 0 0 1px rgba(125,211,252,.5),0 6px 18px -6px rgba(34,211,238,.65)}
-.badge{font-size:12px;color:#7dd3fc;background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.3);border-radius:7px;padding:3px 9px;font-family:var(--mono)}
-.brand small{color:var(--dim);font-weight:500;font-size:12px;font-family:var(--mono)}
-.user{display:flex;gap:14px;align-items:center;font-size:13px;color:var(--muted)}
-.user a{color:#7dd3fc;padding:5px 12px;border:1px solid rgba(56,189,248,.32);border-radius:8px;background:rgba(56,189,248,.08)}
-.user a:hover{border-color:var(--acc);background:rgba(56,189,248,.16)}
-.wrap{max-width:1320px;margin:0 auto;padding:22px 24px 44px}
-.tabs{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:18px;padding:10px;background:rgba(12,20,38,.78);border:1px solid var(--line);border-radius:14px;box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
-.tabs a{display:inline-flex;align-items:center;gap:9px;font-size:14px;font-weight:600;letter-spacing:.3px;color:#c7d5ea;background:rgba(30,44,74,.72);border:1px solid var(--line2);border-radius:10px;padding:11px 22px;transition:all .18s ease;min-height:42px}
-.tabs a::before{content:"";width:7px;height:7px;border-radius:50%;background:#64748b;box-shadow:0 0 0 3px rgba(100,116,139,.18);transition:all .18s ease}
-.tabs a:hover{color:#fff;border-color:rgba(56,189,248,.65);background:rgba(56,189,248,.14);transform:translateY(-1px)}
-.tabs a:hover::before{background:var(--acc)}
-.tabs a.on{color:#04121f;font-weight:800;background:linear-gradient(135deg,#38bdf8,#22d3ee 60%,#67e8f9);border-color:transparent;box-shadow:0 0 0 1px rgba(125,211,252,.6),0 8px 24px -8px rgba(34,211,238,.85)}
-.tabs a.on::before{background:#04121f;box-shadow:0 0 0 3px rgba(4,18,31,.18)}
-.tabs .refresh{margin-left:auto;font-size:12px;color:var(--dim);font-family:var(--mono);padding-right:6px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:0 18px 40px -28px rgba(0,0,0,.9),inset 0 1px 0 rgba(255,255,255,.04)}
-.card h3{margin:0 0 12px;font-size:13px;font-weight:700;letter-spacing:.5px;color:#cfe0f5;display:flex;justify-content:space-between;align-items:center;gap:10px}
+html{color-scheme:light}
+html[data-theme="dark"]{color-scheme:dark}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei","Segoe UI",sans-serif;color:var(--tx);background:var(--bg);min-height:100vh;line-height:1.55;font-size:14px}
+a{color:var(--primary);text-decoration:none}
+a:hover{color:var(--primary-hover)}
+::-webkit-scrollbar{width:5px;height:5px}
+::-webkit-scrollbar-thumb{background:var(--line);border-radius:3px}
+::-webkit-scrollbar-thumb:hover{background:var(--muted)}
+.app{display:flex;min-height:100vh}
+.sidebar{width:var(--sidebar-w);flex:0 0 auto;background:var(--surface);border-right:1px solid var(--line-soft);display:flex;flex-direction:column;position:sticky;top:0;height:100vh;transition:width .18s ease;z-index:20}
+.logo-area{display:flex;align-items:center;gap:10px;height:56px;padding:0 16px;border-bottom:1px solid var(--line-soft);overflow:hidden;white-space:nowrap}
+.logo-badge{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;flex:0 0 32px;border-radius:9px;font:800 12px/1 var(--mono);letter-spacing:.5px;color:#fff;background:linear-gradient(135deg,#2563eb,#38bdf8)}
+.logo-text{font-weight:700;font-size:15px;color:var(--tx)}
+.menu-list{display:flex;flex-direction:column;gap:4px;padding:12px 10px;flex:1}
+.menu-item{display:flex;align-items:center;gap:11px;padding:9px 12px;border-radius:7px;color:var(--tx2);font-size:14px;font-weight:500;transition:background .15s,color .15s;white-space:nowrap;overflow:hidden}
+.menu-item svg{flex:0 0 16px}
+.menu-item:hover{background:var(--surface-2);color:var(--tx)}
+.menu-item.on{background:var(--primary-soft);color:var(--primary);font-weight:600}
+.side-foot{padding:12px 16px;border-top:1px solid var(--line-soft);font-size:12px;color:var(--dim);font-family:var(--mono);white-space:nowrap;overflow:hidden}
+.collapsed .sidebar{width:var(--sidebar-cw)}
+.collapsed .logo-text,.collapsed .mi-label,.collapsed .side-foot{display:none}
+.collapsed .menu-item{justify-content:center;padding:9px 8px}
+.collapsed .logo-area{justify-content:center;padding:0}
+.main{flex:1;min-width:0;display:flex;flex-direction:column}
+.topbar{position:sticky;top:0;z-index:15;height:56px;background:var(--surface);border-bottom:1px solid var(--line-soft);display:flex;align-items:center;gap:12px;padding:0 20px}
+.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;min-height:0;padding:0;border:1px solid var(--line-soft);border-radius:var(--radius-sm);background:var(--surface);color:var(--muted);cursor:pointer}
+.icon-btn:hover{color:var(--primary);border-color:var(--primary-border);background:var(--primary-soft);box-shadow:none}
+.crumb{font-size:15px;font-weight:600;color:var(--tx)}
+.topbar .refresh{font-size:12px;color:var(--dim);font-family:var(--mono)}
+.user{margin-left:auto;display:flex;gap:10px;align-items:center;font-size:13px;color:var(--muted)}
+.user a{color:var(--primary);padding:5px 12px;border:1px solid var(--primary-border);border-radius:var(--radius-sm);background:var(--primary-soft);font-weight:500}
+.user a:hover{background:var(--primary);color:#fff;border-color:var(--primary)}
+.theme-btn{padding:5px 12px;min-height:0;font-size:12px;font-weight:600;background:var(--surface);color:var(--tx2);border:1px solid var(--line);border-radius:var(--radius-sm)}
+.theme-btn:hover{color:var(--primary);border-color:var(--primary-border);background:var(--primary-soft);box-shadow:none}
+.wrap{width:100%;max-width:1360px;margin:0 auto;padding:22px 24px 44px}
+.card{background:var(--surface);border:1px solid var(--card-border);border-radius:var(--radius-md);padding:18px 20px;box-shadow:var(--shadow-sm);transition:box-shadow .18s ease}
+.card:hover{box-shadow:var(--card-hover-shadow)}
+.card h3{margin:0 0 12px;padding-left:10px;font-size:14px;font-weight:600;color:var(--tx);background:var(--grad-bar) left center/3px 14px no-repeat;display:flex;justify-content:space-between;align-items:center;gap:10px}
 .kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:16px}
-.kpi{position:relative;overflow:hidden;background:linear-gradient(160deg,rgba(24,38,66,.95),rgba(13,22,42,.95));border:1px solid var(--line);border-radius:14px;padding:15px 17px;box-shadow:inset 0 1px 0 rgba(255,255,255,.045)}
-.kpi::after{content:"";position:absolute;left:0;top:0;width:100%;height:2px;background:linear-gradient(90deg,var(--acc),var(--acc2),transparent)}
-.kpi .k{font-size:12px;color:var(--muted);letter-spacing:.4px}
-.kpi .v{font-size:28px;font-weight:700;margin-top:6px;line-height:1.15;color:#f4f8ff;font-family:var(--mono);letter-spacing:-.5px}
+.kpi{background:var(--surface);border:1px solid var(--card-border);border-radius:var(--radius-md);padding:15px 17px;box-shadow:var(--shadow-sm)}
+.kpi .k{font-size:12px;color:var(--muted);letter-spacing:.3px}
+.kpi .v{font-size:28px;font-weight:700;margin-top:6px;line-height:1.15;color:var(--tx);font-family:var(--mono);letter-spacing:-.5px}
 .kpi .v small{font-size:12px;font-weight:500;color:var(--muted);font-family:inherit;letter-spacing:0}
 .kpi .d{font-size:12px;color:var(--dim);margin-top:5px}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.muted{color:var(--muted)}
 .row2{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:14px;margin-bottom:16px}
 .legend{font-size:12px;color:var(--muted);font-weight:500}
 .dot{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px}
-.dot.blue{background:var(--acc2)}.dot.red{background:var(--bad)}
+.dot.blue{background:var(--primary)}.dot.red{background:var(--bad)}
 .chart svg{width:100%;height:auto;display:block}
-.errrow{display:grid;grid-template-columns:118px 1fr 34px;gap:10px;align-items:center;font-size:12px;margin-bottom:10px;color:#cbd9ee}
-.errrow b:last-child{font-family:var(--mono);color:#fca5a5;text-align:right}
-.bar{height:9px;background:rgba(120,160,220,.13);border-radius:5px;overflow:hidden}
-.bar i{display:block;height:9px;border-radius:5px;background:linear-gradient(90deg,#f87171,#fb7185)}
+.chart svg .grid-line{stroke:var(--line-soft)}
+.chart svg .axis-tx{fill:var(--dim);font-size:11px}
+.chart svg .bar-fail{fill:var(--bad)}
+.chart svg .stop-a{stop-color:var(--primary)}
+.chart svg .stop-b{stop-color:#60a5fa}
+.dot.green{background:var(--ok)}.dot.amber{background:var(--warn)}
+.sysgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+.sysd{font-size:12px;color:var(--tx2);line-height:1.7}
+.kpi .v.ok{color:var(--ok)}.kpi .v.warn{color:var(--warn)}.kpi .v.bad{color:var(--bad)}.kpi .v.muted{color:var(--muted)}
+.spark.ln-cpu{stroke:var(--primary)}.spark.ln-mem{stroke:var(--ok)}.spark.ln-disk{stroke:var(--warn)}
+circle.ln-cpu{fill:var(--primary)}circle.ln-mem{fill:var(--ok)}circle.ln-disk{fill:var(--warn)}
+@media (max-width:900px){.sysgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.errrow{display:grid;grid-template-columns:118px 1fr 34px;gap:10px;align-items:center;font-size:12px;margin-bottom:10px;color:var(--tx2)}
+.errrow b:last-child{font-family:var(--mono);color:var(--bad);text-align:right}
+.bar{height:9px;background:var(--gray-soft);border-radius:5px;overflow:hidden}
+.bar i{display:block;height:9px;border-radius:5px;background:linear-gradient(90deg,#ef4444,#f87171)}
 .svcs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:16px}
-.svc{display:block;color:inherit;background:linear-gradient(165deg,rgba(22,36,64,.95),rgba(12,21,40,.95));border:1px solid var(--line);border-radius:14px;padding:17px;transition:border-color .18s,transform .18s,box-shadow .18s;box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}
-.svc:hover{border-color:rgba(56,189,248,.7);transform:translateY(-2px);box-shadow:0 16px 34px -20px rgba(34,211,238,.7)}
-.svc .t{font-size:15px;font-weight:700;margin:0 0 10px;color:#f1f6ff}
-.pill{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:700;border-radius:999px;padding:3px 11px;margin-bottom:11px;border:1px solid transparent}
-.pill.ok{background:rgba(52,211,153,.13);color:#6ee7b7;border-color:rgba(52,211,153,.35)}
-.pill.slow{background:rgba(251,191,36,.13);color:#fcd34d;border-color:rgba(251,191,36,.35)}
-.pill.bad{background:rgba(248,113,113,.13);color:#fca5a5;border-color:rgba(248,113,113,.4)}
-.pill.none{background:rgba(148,163,184,.12);color:#cbd5e1;border-color:rgba(148,163,184,.3)}
+.svc{display:block;color:inherit;background:var(--surface);border:1px solid var(--card-border);border-radius:var(--radius-md);padding:17px;transition:border-color .18s,box-shadow .18s,transform .18s;box-shadow:var(--shadow-sm)}
+.svc:hover{border-color:var(--primary-border);transform:translateY(-1px);box-shadow:var(--card-hover-shadow);color:inherit}
+.svc .t{font-size:15px;font-weight:600;margin:0 0 10px;color:var(--tx)}
+.svc .t a{color:var(--tx)}.svc .t a:hover{color:var(--primary)}
+.pill{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;border-radius:999px;padding:3px 11px;margin-bottom:11px;border:1px solid transparent}
+.pill.ok{background:var(--ok-soft);color:var(--ok);border-color:var(--ok-border)}
+.pill.slow{background:var(--warn-soft);color:var(--warn);border-color:var(--warn-border)}
+.pill.bad{background:var(--bad-soft);color:var(--bad);border-color:var(--bad-border)}
+.pill.none{background:var(--gray-soft);color:var(--gray);border-color:var(--gray-border)}
 .svc .m{font-size:12px;color:var(--muted);margin:0 0 5px}
-.svc .m + .m{color:#a9bcd8}
+.svc .m + .m{color:var(--tx2)}
 .svc .route{font-size:12px;color:var(--dim);margin:10px 0 0;word-break:break-all;font-family:var(--mono)}
-.errbox{background:rgba(248,113,113,.09);border:1px solid rgba(248,113,113,.32);border-radius:9px;padding:10px 12px;margin-top:11px;font-size:12px;color:#fecaca;line-height:1.7;word-break:break-word}
-.event{font-size:12px;margin:0 0 8px;padding-bottom:8px;border-bottom:1px dashed rgba(120,160,220,.14);line-height:1.65;color:#cbd9ee}
+.errbox{background:var(--bad-soft);border:1px solid var(--bad-border);border-radius:var(--radius-sm);padding:10px 12px;margin-top:11px;font-size:12px;color:var(--bad);line-height:1.7;word-break:break-word}
+.event{font-size:12px;margin:0 0 8px;padding-bottom:8px;border-bottom:1px dashed var(--line-soft);line-height:1.65;color:var(--tx2)}
 .event:last-of-type{border-bottom:0}
-.tbl-wrap{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow-x:auto;margin-top:12px;box-shadow:0 18px 40px -30px rgba(0,0,0,.9)}
+.tbl-wrap{background:var(--surface);border:1px solid var(--card-border);border-radius:var(--radius-md);overflow-x:auto;margin-top:12px;box-shadow:var(--shadow-sm)}
 table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{padding:10px 12px;border-bottom:1px solid rgba(120,160,220,.1);text-align:left;vertical-align:top}
-th{background:rgba(56,189,248,.07);color:#9fc4e8;font-weight:700;font-size:12px;letter-spacing:.4px;white-space:nowrap}
-tbody tr:hover{background:rgba(56,189,248,.05)}
+th,td{padding:10px 12px;border-bottom:1px solid var(--line-soft);text-align:left;vertical-align:top}
+th{background:var(--surface-2);color:var(--muted);font-weight:600;font-size:12px;letter-spacing:.3px;white-space:nowrap}
+tbody tr:nth-child(even){background:var(--surface-2)}
+tbody tr:hover{background:var(--primary-soft)}
 tbody tr:last-child td{border-bottom:0}
-.tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid transparent}
-.tag.ok{background:rgba(52,211,153,.13);color:#6ee7b7;border-color:rgba(52,211,153,.32)}
-.tag.warn{background:rgba(251,191,36,.13);color:#fcd34d;border-color:rgba(251,191,36,.32)}
-.tag.err{background:rgba(248,113,113,.13);color:#fca5a5;border-color:rgba(248,113,113,.36)}
+td.empty{text-align:center;color:var(--dim);padding:24px}
+.tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid transparent}
+.tag.ok{background:var(--ok-soft);color:var(--ok);border-color:var(--ok-border)}
+.tag.warn{background:var(--warn-soft);color:var(--warn);border-color:var(--warn-border)}
+.tag.err{background:var(--bad-soft);color:var(--bad);border-color:var(--bad-border)}
 .stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin:14px 0}
 .stats .kpi .v{font-size:22px}
 .flt{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}
-button.mini{padding:5px 12px;font-size:12px;font-weight:700}
-input,select,button{padding:9px 12px;border:1px solid var(--line2);border-radius:9px;font-size:13px;background:rgba(10,18,34,.9);color:var(--tx);outline:none;transition:border-color .15s,box-shadow .15s}
-input:focus,select:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(56,189,248,.18)}
+input,select,button{padding:9px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);font-size:13px;background:var(--surface);color:var(--tx);outline:none;min-height:36px;font-family:inherit;transition:border-color .15s,box-shadow .15s}
+input:focus,select:focus{border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-ring)}
 input::placeholder{color:var(--dim)}
-select option{background:#0c1426;color:var(--tx)}
-button{background:linear-gradient(135deg,#38bdf8,#22d3ee);color:#04121f;border-color:transparent;font-weight:800;letter-spacing:.3px;cursor:pointer}
-button:hover{filter:brightness(1.08);box-shadow:0 8px 22px -10px rgba(34,211,238,.9)}
-label.f{display:block;font-size:13px;font-weight:700;margin:16px 0 7px;color:#cfe0f5;letter-spacing:.3px}
+select option{background:var(--surface);color:var(--tx)}
+button{background:var(--primary);color:#fff;border-color:transparent;font-weight:600;cursor:pointer}
+button:hover{background:var(--primary-hover);box-shadow:var(--shadow-sm)}
+button.mini,a.mini{padding:5px 12px;font-size:12px;min-height:0;border-radius:var(--radius-sm)}
+a.mini{display:inline-block;background:var(--primary-soft);color:var(--primary);border:1px solid var(--primary-border);font-weight:600;line-height:1.6}
+a.mini:hover{background:var(--primary);color:#fff;border-color:var(--primary)}
+label.f{display:block;font-size:13px;font-weight:600;margin:16px 0 7px;color:var(--tx2);letter-spacing:.2px}
 .alcfg{display:block;max-width:640px}
 .alcfg .f{display:block;margin:12px 0 6px}
 .alcfg label.f input{margin-right:8px}
@@ -673,37 +854,114 @@ label.f{display:block;font-size:13px;font-weight:700;margin:16px 0 7px;color:#cf
 .alcfg button{margin-top:16px;padding:10px 18px}
 form.stack input{width:100%}
 form.stack button{width:100%;margin-top:18px;padding:11px}
-.login-wrap{max-width:440px;margin:8vh auto;padding:0 18px}
-.login-card{background:linear-gradient(170deg,rgba(22,36,64,.96),rgba(10,18,34,.97));border:1px solid var(--line2);border-radius:18px;padding:30px 28px;box-shadow:0 30px 80px -30px rgba(0,0,0,.95),0 0 0 1px rgba(56,189,248,.08),inset 0 1px 0 rgba(255,255,255,.06)}
-.login-card h2{margin:0 0 6px;font-size:20px;letter-spacing:.4px;color:#f4f8ff;display:flex;align-items:center;gap:10px}
-.login-card h2::before{content:"";width:4px;height:20px;border-radius:2px;background:linear-gradient(180deg,var(--acc),var(--acc2))}
+textarea{padding:9px 12px;border:1px solid var(--line);border-radius:var(--radius-sm);font-size:13px;background:var(--surface);color:var(--tx);outline:none;font-family:inherit;line-height:1.6;width:100%}
+textarea:focus{border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-ring)}
+textarea.mono{font-family:var(--mono);font-size:12px}
+.cfggrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:16px}
+.cfggrid .card{margin:0}
+.cfgrow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px}
+.cfgrow .full{grid-column:1/-1}
+.cfgrow label{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
+.cfgrow input[type=text],.cfgrow input[type=number],.cfgrow input[type=time]{width:100%}
+.cfgrow .chk{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--tx2);margin:0;min-height:36px}
+.cfgrow .chk input{width:15px;height:15px;min-height:0;padding:0;accent-color:var(--primary)}
+.readonly{font-size:12px;color:var(--muted);line-height:1.8;margin:0 0 10px}
+.readonly code{font-size:11.5px}
+.preview{background:var(--surface-2);border:1px dashed var(--line);border-radius:var(--radius-sm);padding:10px 12px;font-size:12.5px;color:var(--tx2);white-space:pre-wrap;word-break:break-word;margin:10px 0 0;font-family:inherit}
+.pre{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-all;background:var(--surface-2);border:1px solid var(--line-soft);border-radius:var(--radius-sm);padding:12px;max-height:260px;overflow:auto;margin:0}
+.tplvars{font-size:12px;color:var(--dim);margin:6px 0 0;line-height:1.7}
+.tplvars code{margin-right:4px}
+.tpl-act{display:flex;gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap}
+.tpl-act button,.cfgrow button{padding:8px 16px;min-height:0}
+a.mini.danger{background:var(--bad-soft);color:var(--bad);border-color:var(--bad-border)}
+a.mini.danger:hover{background:var(--bad);color:#fff;border-color:var(--bad)}
+.hint{font-size:12px;color:var(--dim);margin-top:14px;line-height:1.75}
+.banner{background:var(--warn-soft);border:1px solid var(--warn-border);color:var(--banner-tx);border-radius:var(--radius);padding:11px 16px;margin-bottom:14px;font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.banner a{background:var(--banner-btn-bg);color:#1f1300;border-radius:var(--radius-sm);padding:6px 14px;font-weight:700;white-space:nowrap}
+.cfgtbl code{word-break:break-all}
+.audit-ev{font-weight:600;color:var(--tx)}
+.audit-ok{color:var(--ok)}.audit-bad{color:var(--bad)}
+.msg{padding:10px 13px;border-radius:var(--radius-sm);font-size:13px;margin-top:14px;font-weight:600}
+.msg.err{background:var(--bad-soft);color:var(--bad);border:1px solid var(--bad-border)}
+.msg.ok{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-border)}
+code{background:var(--primary-soft);border:1px solid var(--primary-border);color:var(--primary);border-radius:5px;padding:1px 6px;font-size:12px;font-family:var(--mono)}
+.foot{margin-top:26px;padding:12px 4px 0;border-top:1px solid var(--line-soft);font-size:12px;color:var(--dim);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-family:var(--mono)}
+.foot code{font-size:12px}
+.subtabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px;border-bottom:1px solid var(--line-soft);padding-bottom:10px}
+.subtabs a{padding:6px 14px;border-radius:7px;font-size:13px;font-weight:500;color:var(--muted);border:1px solid transparent}
+.subtabs a:hover{background:var(--surface);color:var(--tx);border-color:var(--line-soft)}
+.subtabs a.on{background:var(--primary-soft);color:var(--primary);border-color:var(--primary-border);font-weight:600}
+.nav-mask{display:none}
+.login-split{display:flex;width:100%;min-height:100vh}
+.login-hero{flex:1;display:flex;flex-direction:column;justify-content:center;padding:52px 56px;background:linear-gradient(135deg,#1e40af,#2563eb 55%,#0ea5e9);color:#fff;position:relative;overflow:hidden}
+.login-hero::after{content:"";position:absolute;right:-120px;bottom:-120px;width:360px;height:360px;border-radius:50%;background:radial-gradient(circle,rgba(255,255,255,.18),transparent 70%)}
+.brand-lg{display:flex;align-items:center;gap:12px;font-size:22px;font-weight:700;letter-spacing:.3px}
+.brand-lg .logo-badge{background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.4);color:#fff}
+.hero-sub{margin:14px 0 26px;font-size:14px;opacity:.9;line-height:1.8}
+.hero-points{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:12px;font-size:13px;opacity:.95;position:relative;z-index:1}
+.hero-points li{padding-left:20px;position:relative;line-height:1.7}
+.hero-points li::before{content:"";position:absolute;left:0;top:8px;width:7px;height:7px;border-radius:50%;background:#fff;opacity:.85}
+.hero-points code{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.3);color:#fff}
+.hero-foot{margin-top:34px;font-size:12px;opacity:.75;font-family:var(--mono)}
+.login-panel{flex:0 0 480px;display:flex;align-items:center;justify-content:center;padding:32px 24px;background:var(--bg)}
+.login-card{width:100%;max-width:400px;background:var(--surface);border:1px solid var(--card-border);border-radius:var(--radius-lg);padding:30px 28px;box-shadow:var(--shadow-lg)}
+.login-card h2{margin:0 0 6px;font-size:20px;letter-spacing:.3px;color:var(--tx);display:flex;align-items:center;gap:10px}
+.login-card h2::before{content:"";width:4px;height:20px;border-radius:2px;background:var(--grad-bar)}
 .login-card .sub{font-size:13px;color:var(--muted);margin:0 0 20px;line-height:1.7}
 .login-card button[type=submit]{width:100%;margin-top:18px;padding:11px}
 .chk{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--muted);margin-top:16px}
-.chk input{accent-color:var(--acc);width:15px;height:15px;padding:0}
-.hint{font-size:12px;color:var(--dim);margin-top:14px;line-height:1.75}
-.banner{background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.38);color:#fde68a;border-radius:12px;padding:11px 16px;margin-bottom:14px;font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.banner a{color:#04121f;background:linear-gradient(135deg,#fbbf24,#f59e0b);border-radius:8px;padding:6px 14px;font-weight:800;white-space:nowrap}
-.banner a:hover{color:#04121f;filter:brightness(1.08)}
-.cfgtbl code{word-break:break-all}
-.audit-ev{font-weight:700;color:#cfe0f5}
-.audit-ok{color:#6ee7b7}.audit-bad{color:#fca5a5}
-.msg{padding:10px 13px;border-radius:10px;font-size:13px;margin-top:14px;font-weight:600}
-.msg.err{background:rgba(248,113,113,.12);color:#fecaca;border:1px solid rgba(248,113,113,.4)}
-.msg.ok{background:rgba(52,211,153,.12);color:#a7f3d0;border:1px solid rgba(52,211,153,.38)}
-.msg.ok{background:rgba(52,211,153,.12);color:#a7f3d0;border:1px solid rgba(52,211,153,.38)}
-code{background:rgba(56,189,248,.1);border:1px solid rgba(56,189,248,.18);color:#a5e4ff;border-radius:5px;padding:1px 6px;font-size:12px;font-family:var(--mono)}
-.foot{margin-top:26px;padding:12px 4px 0;border-top:1px solid rgba(120,160,220,.12);font-size:12px;color:var(--dim);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-family:var(--mono)}
-.foot code{font-size:12px}
-@media (max-width:860px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.row2,.svcs{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.tabs a{flex:1 1 calc(50% - 10px);justify-content:center;padding:11px 12px}.tabs .refresh{flex-basis:100%;margin-left:0;text-align:right}}
+.chk input{accent-color:var(--primary);width:15px;height:15px;padding:0;min-height:0}
+@media (max-width:860px){
+  .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.row2,.svcs{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .sidebar{position:fixed;left:0;top:0;transform:translateX(-100%);transition:transform .2s ease;box-shadow:var(--shadow-lg)}
+  .nav-open .sidebar{transform:none}
+  .nav-open .nav-mask{display:block;position:fixed;inset:0;background:rgba(0,0,0,.32);z-index:18}
+  .topbar{padding:0 12px}.wrap{padding:16px 12px 32px}
+  .login-split{flex-direction:column}.login-hero{flex:none;padding:28px 24px}.login-panel{flex:none;padding:24px 16px}
+}
 """
+
+_THEME_BOOT_JS = """<script>
+(function(){
+  try{
+    if(localStorage.getItem('oa_theme')==='dark')document.documentElement.setAttribute('data-theme','dark');
+    if(localStorage.getItem('oa_sidebar')==='1')document.addEventListener('DOMContentLoaded',function(){document.body.classList.add('collapsed');});
+  }catch(e){}
+  window._toggleTheme=function(){
+    var d=document.documentElement.getAttribute('data-theme')==='dark';
+    if(d){document.documentElement.removeAttribute('data-theme');}else{document.documentElement.setAttribute('data-theme','dark');}
+    try{localStorage.setItem('oa_theme',d?'light':'dark');}catch(e){}
+    var b=document.getElementById('themeBtn');if(b){b.textContent=d?'深色':'浅色';}
+  };
+  window._toggleSide=function(){
+    if(window.innerWidth<=860){document.body.classList.toggle('nav-open');return;}
+    var c=document.body.classList.toggle('collapsed');
+    try{localStorage.setItem('oa_sidebar',c?'1':'0');}catch(e){}
+  };
+  window._closeNav=function(){document.body.classList.remove('nav-open');};
+  document.addEventListener('DOMContentLoaded',function(){
+    var d=document.documentElement.getAttribute('data-theme')==='dark';
+    var b=document.getElementById('themeBtn');if(b){b.textContent=d?'浅色':'深色';}
+  });
+})();
+</script>"""
+
+_NAV_ICONS = {
+    "dash": '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>',
+    "services": '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h10M3 8h10M3 12h10"/></svg>',
+    "logs": '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5l3 3v9H4z"/><path d="M7 7h4M7 10h4"/></svg>',
+    "alerts": '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l6 11H2z"/><path d="M8 6v3M8 11.3v.4"/></svg>',
+    "settings": '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/></svg>',
+}
 
 
 def _shell_html(active: str, body: str, script: str = "") -> str:
-    """统一后台外壳：顶部栏 + 页签（全部指向 /admin/login?tab=*，页内切换）。"""
+    """统一后台外壳（R-12）：顶栏 + 左侧可折叠导航（全部指向 /admin/login?tab=*），浅/深双主题。"""
     logged = is_authenticated()
-    tabs = "".join(
-        f'<a class="{"on" if t == active else ""}" href="/admin/login?tab={t}">{_TAB_LABEL[t]}</a>'
+    nav_items = "".join(
+        f'<a class="menu-item{" on" if t == active else ""}" href="/admin/login?tab={t}" title="{_TAB_LABEL[t]}"'
+        + (' aria-current="page"' if t == active else "")
+        + f'>{_NAV_ICONS[t]}<span class="mi-label">{_TAB_LABEL[t]}</span></a>'
         for t in TABS
     )
     user_html = (
@@ -715,50 +973,73 @@ def _shell_html(active: str, body: str, script: str = "") -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <meta name="robots" content="noindex,nofollow" />
 <title>{_TAB_LABEL.get(active, '运维后台')} · OA 协同服务运维后台</title>
-<style>{_CSS}</style></head>
+{_THEME_BOOT_JS}<style>{_CSS}</style></head>
 <body>
-<div class="topbar">
-  <div class="brand">OA 协同服务运维后台
-    <span class="badge">/admin/login</span>
-    <small>v{escape(APP_VERSION)}</small>
+<div class="app">
+  <aside class="sidebar" aria-label="侧边导航">
+    <div class="logo-area"><span class="logo-badge">OA</span><span class="logo-text">运维后台</span></div>
+    <nav class="menu-list" aria-label="主导航">{nav_items}</nav>
+    <div class="side-foot">v{escape(APP_VERSION)}</div>
+  </aside>
+  <div class="nav-mask" onclick="_closeNav()"></div>
+  <div class="main">
+    <header class="topbar">
+      <button class="icon-btn" type="button" aria-label="折叠侧栏" title="折叠侧栏" onclick="_toggleSide()">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
+      </button>
+      <span class="crumb">{_TAB_LABEL.get(active, '运维后台')}</span>
+      <span class="refresh" id="refreshedAt"></span>
+      <div class="user">{user_html}
+        <button class="theme-btn" id="themeBtn" type="button" aria-label="切换主题" onclick="_toggleTheme()">深色</button>
+      </div>
+    </header>
+    <main class="wrap">
+      {body}
+      <div class="foot"><span>v{escape(APP_VERSION)} · commit <code>{escape(APP_GIT_COMMIT)}</code></span><span>{escape(_foot_deploy_text())}</span></div>
+    </main>
   </div>
-  <div class="user">{user_html}</div>
-</div>
-<div class="wrap">
-  <div class="tabs">{tabs}<span class="refresh" id="refreshedAt"></span></div>
-  {body}
-  <div class="foot"><span>v{escape(APP_VERSION)} · commit <code>{escape(APP_GIT_COMMIT)}</code></span><span>{escape(_foot_deploy_text())}</span></div>
 </div>
 {script}
 </body></html>"""
 
 
 def render_login_page(next_path: str, msg: str = "", msg_kind: str = "err") -> str:
-    """未登录时的登录卡（同属 /admin/login，样式与外壳一致）。"""
+    """未登录时的登录页（R-12 左右分屏，与主界面共用双主题 token）。"""
     msg_html = f'<div class="msg {escape(msg_kind)}">{escape(msg)}</div>' if msg else ""
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <meta name="robots" content="noindex,nofollow" />
 <title>运维后台登录 · OA 协同服务</title>
-<style>{_CSS}</style></head>
+{_THEME_BOOT_JS}<style>{_CSS}</style></head>
 <body>
-<div class="topbar">
-  <div class="brand">OA 协同服务运维后台 <span class="badge">/admin/login</span><small>v{escape(APP_VERSION)}</small></div>
+<div class="login-split">
+  <section class="login-hero">
+    <div class="brand-lg"><span class="logo-badge">OA</span> OA 协同服务运维后台</div>
+    <p class="hero-sub">泛微 E9 接口监控 · 探针健康 · 告警值守 · 审计留痕</p>
+    <ul class="hero-points">
+      <li>统一入口 <code>/admin/login</code>，一处看全量 API 状态</li>
+      <li>探针每轮自动巡检，异常经 OA 消息通道通知</li>
+      <li>所有写操作留审计，口令不落页面</li>
+    </ul>
+    <div class="hero-foot">v{escape(APP_VERSION)} · 内网运维专用</div>
+  </section>
+  <section class="login-panel">
+    <div class="login-card">
+      <h2>后台登录中心</h2>
+      <p class="sub">登录后可查看 API 大盘、服务目录、探针健康与访问日志。凭证为 .env 中 EXIT_PERMIT_API_TOKEN。</p>
+      <form method="post" action="/admin/login">
+        <input type="hidden" name="next" value="{escape(next_path)}" />
+        <label class="f" for="token">后台登录口令</label>
+        <input type="password" name="token" id="token" placeholder="EXIT_PERMIT_API_TOKEN" autocomplete="current-password" autofocus style="width:100%" />
+        <label class="chk"><input type="checkbox" name="remember" value="1" /> 7 天内记住我（本机浏览器）</label>
+        <button type="submit" style="width:100%;margin-top:16px">登录</button>
+        {msg_html}
+      </form>
+      <p class="hint">仅限本公司运维与系统管理员使用。连续输错将被限流，登录与改密行为会写入审计日志（logs/admin_auth.jsonl）。</p>
+    </div>
+  </section>
 </div>
-<div class="login-wrap"><div class="login-card">
-  <h2>后台登录中心</h2>
-  <p class="sub">登录后可查看 API 大盘、服务目录、探针健康与访问日志。凭证为 .env 中 EXIT_PERMIT_API_TOKEN。</p>
-  <form method="post" action="/admin/login">
-    <input type="hidden" name="next" value="{escape(next_path)}" />
-    <label class="f" for="token">后台登录口令</label>
-    <input type="password" name="token" id="token" placeholder="EXIT_PERMIT_API_TOKEN" autocomplete="current-password" autofocus style="width:100%" />
-    <label class="chk"><input type="checkbox" name="remember" value="1" /> 7 天内记住我（本机浏览器）</label>
-    <button type="submit" style="width:100%;margin-top:16px">登录</button>
-    {msg_html}
-  </form>
-  <p class="hint">仅限本公司运维与系统管理员使用。连续输错将被限流，登录与改密行为会写入审计日志（logs/admin_auth.jsonl）。</p>
-</div></div>
 </body></html>"""
 
 
@@ -772,7 +1053,7 @@ def _trend_svg(hourly: list) -> str:
     bars, grid = [], []
     for gy in (0, 1 / 3, 2 / 3, 1):
         y = pad_t + plot_h * gy
-        grid.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{W - 4}" y2="{y:.1f}" stroke="rgba(120,160,220,.14)" stroke-width="1"/>')
+        grid.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{W - 4}" y2="{y:.1f}" class="grid-line" stroke-width="1"/>')
     for i, h in enumerate(hourly):
         x = pad_l + slot * i + (slot - bw) / 2
         total = h["ok"] + h["fail"]
@@ -783,12 +1064,12 @@ def _trend_svg(hourly: list) -> str:
         if ok_h > 0:
             bars.append(f'<rect x="{x:.1f}" y="{base_y - ok_h:.1f}" width="{bw:.1f}" height="{ok_h:.1f}" rx="2" fill="url(#okGrad)"/>')
         if fail_h > 0:
-            bars.append(f'<rect x="{x:.1f}" y="{base_y - bar_h:.1f}" width="{bw:.1f}" height="{max(fail_h, 2):.1f}" rx="2" fill="#f87171"/>')
+            bars.append(f'<rect x="{x:.1f}" y="{base_y - bar_h:.1f}" width="{bw:.1f}" height="{max(fail_h, 2):.1f}" rx="2" class="bar-fail"/>')
     labels = []
     for i in range(0, len(hourly), max(len(hourly) // 5, 1)):
         x = pad_l + slot * i + slot / 2
-        labels.append(f'<text x="{x:.1f}" y="{H - 4}" font-size="11" fill="#5f7698" text-anchor="middle">{escape(hourly[i]["label"])}</text>')
-    defs = '<defs><linearGradient id="okGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs>'
+        labels.append(f'<text x="{x:.1f}" y="{H - 4}" class="axis-tx" text-anchor="middle">{escape(hourly[i]["label"])}</text>')
+    defs = '<defs><linearGradient id="okGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" class="stop-b"/><stop offset="100%" class="stop-a"/></linearGradient></defs>'
     return f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="近24小时调用趋势">{defs}{"".join(grid)}{"".join(bars)}{"".join(labels)}</svg>'
 
 
@@ -917,6 +1198,7 @@ def _render_dash(data: dict, frag: bool = False) -> str:
 <div class="card"><h3>最近异常事件</h3>{ev_html}
   <p class="hint" style="margin:8px 0 0">探针最近检测：{escape(str(data['checked_at']))} · 每 {max(PROBE_INTERVAL // 60, 1)} 分钟一轮。</p></div>
 {hist_html}
+{_system_card_html(data)}
 """
     if frag:
         return body
@@ -938,7 +1220,7 @@ setInterval(function(){
   if(_busy)return;
   fetch('/admin/console/data',{headers:{'Accept':'application/json'}}).then(function(r){return r.ok?r.json():null;}).then(function(d){
     if(!d)return;
-    var s=JSON.stringify({t:d.totals24h,u:d.uptime_text,c:d.checked_at});
+    var s=JSON.stringify({t:d.totals24h,u:d.uptime_text,c:d.checked_at,y:(d.system||{}).levels});
     if(_sig&&s!==_sig){_swap(s);}
     else{_sig=s;_stamp();}
   }).catch(function(){});
@@ -980,7 +1262,7 @@ def _render_services(data: dict, try_res: dict | None = None) -> str:
             f"<input type='hidden' name='tag' value='{escape(s['tag'])}' />"
             f"<button type='submit' class='mini' title='真实只读查询 + 内存渲染，不写缓存'>试跑</button></form></td></tr>"
         )
-    body_rows = "\n".join(rows) if rows else "<tr><td colspan='6' style='text-align:center;color:#5f7698;padding:24px'>注册表为空</td></tr>"
+    body_rows = "\n".join(rows) if rows else "<tr><td colspan='6' class='empty'>注册表为空</td></tr>"
     body = f"""
 <p class="hint" style="margin:0 0 12px">当前进程已注册的全部 API 服务，数据源为 flows 注册表（路由、探针、日志下拉、SPA 白名单都由它生成）。新增流程只需在 flows.py 加一行定义并新建对应 service 与模板。</p>
 {_try_run_html(try_res)}
@@ -1105,8 +1387,8 @@ def _render_logs(data: dict, args) -> str:
     for r in logs:
         sc = int(r.get("status_code") or 0)
         badge_cls = "err" if _is_fail(r) else ("ok" if r.get("action") == "read_existing" else "warn")
-        err_html = f"<br><small style='color:#fca5a5'>{escape(str(r.get('error_detail') or ''))}</small>" if r.get("error_detail") else ""
-        stage_html = f" <small style='color:#fca5a5'>[{escape(str(r.get('error_stage')))}]</small>" if r.get("error_stage") else ""
+        err_html = f"<br><small class='bad'>{escape(str(r.get('error_detail') or ''))}</small>" if r.get("error_detail") else ""
+        stage_html = f" <small class='bad'>[{escape(str(r.get('error_stage')))}]</small>" if r.get("error_stage") else ""
         tid = str(r.get("trace_id") or "").strip()
         tid_html = f"<br><code>{escape(tid)}</code>" if tid else ""
         rows_html.append(
@@ -1118,7 +1400,7 @@ def _render_logs(data: dict, args) -> str:
             f"<td>{escape(str(r.get('duration_ms') or 0))} ms</td>"
             f"<td>{escape(str(r.get('msg') or ''))}{stage_html}{err_html}</td></tr>"
         )
-    body_rows = "\n".join(rows_html) if rows_html else "<tr><td colspan='7' style='text-align:center;color:#5f7698;padding:24px'>暂无匹配日志</td></tr>"
+    body_rows = "\n".join(rows_html) if rows_html else "<tr><td colspan='7' class='empty'>暂无匹配日志</td></tr>"
     flow_options_html = "\n".join(
         f'<option value="{escape(f.route)}" {"selected" if path_q == f.route else ""}>{escape(f.name)} ({escape(f.tag)})</option>'
         for f in FLOWS
@@ -1193,6 +1475,43 @@ def _settings_rows() -> list:
     return rows
 
 
+def _env_rows() -> list:
+    """R-15：运行环境（只读）明细；只展示汇总数值，不暴露口令/环境变量/命令行。"""
+    try:
+        d = _system_data()
+    except Exception:
+        d = {}
+    cpu = d.get("cpu") or {}
+    mem = d.get("mem") or {}
+    proc = d.get("proc") or {}
+    logs = d.get("logs") or {}
+    load = d.get("load")
+    load_txt = (f'{load.get("avg1")} / {load.get("avg5")} / {load.get("avg15")}'
+                if isinstance(load, dict) else "不支持（Windows）")
+    disks = "；".join(
+        f'{x.get("name")} {_pct_txt(x.get("percent"))}（剩余 {x.get("free_percent")}% · '
+        f'{x.get("used_gb")}/{x.get("total_gb")} GB）'
+        for x in (d.get("disks") or [])
+    ) or "—"
+    raw = [
+        ("主机名", str(proc.get("hostname") or "—")),
+        ("平台", str(proc.get("platform") or "—")),
+        ("CPU 使用率 / 核数", f'{_pct_txt(cpu.get("percent"))} / {cpu.get("cores") or "—"} 核'),
+        ("1/5/15 分钟负载", load_txt),
+        ("内存 已用/总量", (f'{mem.get("used_gb")}/{mem.get("total_gb")} GB（{_pct_txt(mem.get("percent"))}）'
+                            if mem.get("total_gb") is not None else "—")),
+        ("磁盘使用率", disks),
+        ("进程 PID / Python", f'{proc.get("pid") or "—"} / {proc.get("python") or "—"}'),
+        ("worker 启动 / 已运行", f'{proc.get("started_at") or "—"}（{proc.get("uptime_text") or "—"}）'),
+        ("进程内存 RSS / 线程数",
+         f'{str(proc.get("rss_mb")) + " MB" if proc.get("rss_mb") is not None else "N/A"} / {proc.get("threads") if proc.get("threads") is not None else "—"}'),
+        ("日志目录大小 / 文件数",
+         f'{logs.get("total_mb") if logs.get("total_mb") is not None else "—"} MB / '
+         f'{logs.get("files") if logs.get("files") is not None else "—"} 个（最大 {logs.get("largest") or "—"}）'),
+    ]
+    return [(k, escape(str(v))) for k, v in raw]
+
+
 def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
     from auth_admin import current_token
     tok = current_token()
@@ -1202,6 +1521,10 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
     cfg_rows = "\n".join(
         f'<tr><th scope="row" style="width:180px">{escape(k)}</th><td>{v}</td></tr>'
         for k, v in _settings_rows()
+    )
+    env_rows = "\n".join(
+        f'<tr><th scope="row" style="width:180px">{escape(k)}</th><td>{v}</td></tr>'
+        for k, v in _env_rows()
     )
 
     deploys = read_deploy_log(10)
@@ -1214,7 +1537,7 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
             for d in deploys
         )
     else:
-        deploy_rows = '<tr><td colspan="4" style="text-align:center;color:#5f7698;padding:20px">暂无发布记录</td></tr>'
+        deploy_rows = '<tr><td colspan="4" class="empty">暂无发布记录</td></tr>'
 
     ops = read_ops_audit(20)
     if ops:
@@ -1229,7 +1552,7 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
             for a in ops
         )
     else:
-        ops_rows = '<tr><td colspan="7" style="text-align:center;color:#5f7698;padding:20px">暂无记录</td></tr>'
+        ops_rows = '<tr><td colspan="7" class="empty">暂无记录</td></tr>'
 
     audit = _read_admin_audit(20)
     if audit:
@@ -1242,7 +1565,7 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
             for a in audit
         )
     else:
-        audit_rows = '<tr><td colspan="5" style="text-align:center;color:#5f7698;padding:20px">暂无记录</td></tr>'
+        audit_rows = '<tr><td colspan="5" class="empty">暂无记录</td></tr>'
 
     body = f"""
 <div class="card" style="max-width:520px">
@@ -1265,6 +1588,12 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
   <h3>当前生效配置（只读）</h3>
   <p class="hint" style="margin:0 0 10px">配置在进程启动时从 .env 读取；修改 .env 后需重启 worker 才生效。口令只展示长度/空白/#/引号特征，不显示明文。</p>
   <div class="tbl-wrap cfgtbl" style="margin-top:0"><table><tbody>{cfg_rows}</tbody></table></div>
+</div>
+
+<div class="card" style="margin-top:16px">
+  <h3>运行环境（只读）</h3>
+  <p class="hint" style="margin:0 0 10px">宿主机 CPU/内存/磁盘/负载/进程与日志目录汇总（R-15，采样缓存 5 秒）。只展示汇总数值，不包含环境变量、命令行与口令。</p>
+  <div class="tbl-wrap cfgtbl" style="margin-top:0"><table><tbody>{env_rows}</tbody></table></div>
 </div>
 
 <div class="card" style="margin-top:16px">
@@ -1437,6 +1766,235 @@ def admin_alerts_config_export():
     return _alert_config_xlsx()
 
 
+_ALERT_SUBTABS = (("alerts", "告警记录"), ("patrol", "巡检配置"), ("templates", "消息模板"), ("config", "告警配置"))
+
+
+def _alerts_subtabs(sub: str) -> str:
+    """告警页二级标签：告警记录 / 巡检配置（R-13）/ 消息模板（R-14）/ 告警配置（R-11）。"""
+    links = []
+    for k, label in _ALERT_SUBTABS:
+        on = (k == sub)
+        href = "/admin/login?tab=alerts" if k == "alerts" else f"/admin/login?tab=alerts&sub={k}"
+        links.append(f'<a class="{"on" if on else ""}" href="{href}"'
+                     + (' aria-current="page"' if on else "")
+                     + f'>{escape(label)}</a>')
+    return '<div class="subtabs" role="tablist" aria-label="告警子页">' + "".join(links) + "</div>"
+
+
+def _cfg_operator() -> str:
+    return (request.form.get("operator") or request.headers.get("X-Operator") or "").strip() or "后台操作员"
+
+
+def _svc_readonly_info(key: str) -> str:
+    """巡检项只读信息：类型 / 主表 / 路由 / 超时来源 / 当前探针结果（不提供改表名与 SQL 入口）。"""
+    health = load_cached() or {}
+    apis = health.get("apis") or {}
+    if key == "db":
+        c = _config.SQLSERVER_CONFIG
+        r = health.get("db") or {}
+        rows = [
+            ("类型", "数据库连通性（SELECT DB_NAME() / SUSER_SNAME()）"),
+            ("连接", f'{escape(str(c.get("server")))}:{escape(str(c.get("port")))} / {escape(str(c.get("database")))} · 账号 {escape(str(c.get("user")))}'),
+            ("口令特征", escape(_pwd_features(str(c.get("password") or "")))),
+            ("超时来源", f'.env 登录 {escape(str(c.get("login_timeout")))} 秒 / 查询 {escape(str(c.get("timeout")))} 秒'),
+        ]
+    else:
+        flow = next((f for f in FLOWS if f.tag == key), None)
+        r = apis.get(key) or {}
+        if flow is None:
+            return "<p class='readonly'>未注册的流程标识</p>"
+        rows = [
+            ("类型", "流程只读查询（flows 注册表固定，后台不可改表名 / SQL）"),
+            ("主表", f'<code>{escape(flow.table)}</code>'),
+            ("接口 / 缓存", f'<code>{escape(flow.route)}</code> · <code>{escape(flow.dir_name)}</code>'),
+            ("超时来源", "查询超时取自 .env（SQLSERVER_CONFIG.timeout）"),
+        ]
+    if r:
+        mark = '<span class="ok">正常</span>' if r.get("ok") else '<span class="bad">失败</span>'
+        if r.get("disabled"):
+            mark = '<span class="muted">已停用巡检</span>'
+        res = (f'最近检测 {escape(str(health.get("checked_at") or "—"))} · {mark} · {escape(str(r.get("ms") or 0))} ms · '
+               f'{escape(str(r.get("msg") or ""))}')
+    else:
+        res = "当前探针结果：暂无（尚未检测）"
+    rows.append(("当前结果", res))
+    return "".join(f'<div class="readonly"><b>{escape(k)}：</b>{v}</div>' for k, v in rows)
+
+
+def _render_patrol(msg: str = "", msg_kind: str = "err") -> str:
+    """R-13 巡检配置中心：每日巡检次数/时间点 + db/719/720/724 明细可编辑 + 导入导出/恢复默认。"""
+    import console_config as _cc
+    import probe as _probe
+
+    cfg = _cc.load_config()
+    patrol = cfg.get("patrol") or {}
+    services = cfg.get("services") or {}
+    msg_html = f'<div class="msg {escape(msg_kind)}">{escape(msg)}</div>' if msg else ""
+    degraded = ""
+    if cfg.get("_degraded"):
+        degraded = ('<div class="msg err">配置文件存在非法内容，已逐项回落默认：'
+                    + escape("；".join(cfg.get("_errors") or [])[:300]) + "（请检查后重新保存）</div>")
+    times_txt = ", ".join(patrol.get("times") or [])
+    host_on = bool(patrol.get("host_alert_enabled"))
+
+    svc_cards = []
+    order = [("db", "数据库")] + [(f.tag, f.name) for f in FLOWS]
+    for key, default_name in order:
+        c = services.get(key) or _cc.DEFAULT_SERVICES.get(key) or {}
+        name = str(c.get("display_name") or default_name)
+        slow = int(c.get("slow_ms") if c.get("slow_ms") is not None else _probe.SLOW_MS)
+        svc_cards.append(f"""
+<div class="card">
+  <h3>{escape(name)} <span class="legend">#{escape(key)}</span></h3>
+  {_svc_readonly_info(key)}
+  <form method="post" action="/admin/alerts/patrol/services" class="cfgrow">
+    <input type="hidden" name="service" value="{escape(key)}" />
+    <div><label for="dn_{escape(key)}">显示名称（≤30 字）</label>
+      <input type="text" id="dn_{escape(key)}" name="display_name" value="{escape(name)}" maxlength="30" /></div>
+    <div><label for="sm_{escape(key)}">慢响应阈值 slow_ms（0~60000）</label>
+      <input type="number" id="sm_{escape(key)}" name="slow_ms" value="{slow}" min="0" max="60000" step="100" /></div>
+    <div class="full"><label for="nt_{escape(key)}">说明备注（≤200 字）</label>
+      <input type="text" id="nt_{escape(key)}" name="note" value="{escape(str(c.get('note') or ''))}" maxlength="200" /></div>
+    <label class="chk" for="ec_{escape(key)}"><input type="checkbox" id="ec_{escape(key)}" name="enabled_check" value="1"{' checked' if c.get('enabled_check', True) else ''} /> 参与巡检（enabled_check）</label>
+    <label class="chk" for="ea_{escape(key)}"><input type="checkbox" id="ea_{escape(key)}" name="enabled_alert" value="1"{' checked' if c.get('enabled_alert', True) else ''} /> 参与告警（enabled_alert）</label>
+    <label class="chk" for="ds_{escape(key)}"><input type="checkbox" id="ds_{escape(key)}" name="in_daily_summary" value="1"{' checked' if c.get('in_daily_summary', True) else ''} /> 计入每日摘要（in_daily_summary）</label>
+    <div class="full"><button type="submit">保存 {escape(name)} 配置</button></div>
+  </form>
+</div>""")
+
+    body = f"""
+{_alerts_subtabs("patrol")}
+{msg_html}{degraded}
+<div class="card" style="margin-bottom:16px">
+  <h3>每日巡检计划 <span class="legend">保存后下一轮探针即时生效，无需重启</span></h3>
+  <p class="hint" style="margin:0 0 12px">每到一个时间点后当天首轮探针发一条日报（去重键为 日期@时间点）。探针采集间隔 {max(PROBE_INTERVAL // 60, 1)} 分钟（来源 .env EXIT_PROBE_INTERVAL_SECONDS，只读，后台不改）。单时间点默认 08:30，与现网行为一致。</p>
+  <form method="post" action="/admin/alerts/patrol/config" class="alcfg">
+    <label class="f" for="pcount">每日巡检次数（1~24）</label>
+    <input type="number" id="pcount" name="count" value="{int(patrol.get('count') or 1)}" min="1" max="24" step="1" onchange="_suggestTimes()" />
+    <label class="f" for="ptimes">时间点（HH:MM，英文逗号分隔，数量必须等于次数）</label>
+    <input type="text" id="ptimes" name="times" value="{escape(times_txt)}" placeholder="08:30" />
+    <label class="f" for="phost"><input type="checkbox" id="phost" name="host_alert_enabled" value="1"{' checked' if host_on else ''} /> 开启宿主机阈值告警（CPU/内存/磁盘 ≥60% 或磁盘剩余 <10% 即告警，默认关）</label>
+    <button type="submit">保存巡检计划</button>
+    <button type="submit" name="action" value="reset"
+      onclick="return confirm('恢复默认巡检计划（1 次 / 08:30，宿主机告警关）？');"
+      style="background:var(--surface);color:var(--tx2);border:1px solid var(--line);margin-left:10px">恢复默认巡检计划</button>
+  </form>
+</div>
+<div class="cfggrid">{''.join(svc_cards)}</div>
+<div class="card">
+  <h3>配置导入 / 导出 <span class="legend">导入前请先导出留底</span></h3>
+  <p class="hint" style="margin:0 0 10px">导出为 JSON（含巡检计划、巡检项明细、消息模板三分区，不含下划线元字段）。导入时整份校验，任一字段非法整体拒绝且不改原文件。</p>
+  <div class="tpl-act" style="margin-top:0">
+    <a class="mini" href="/admin/alerts/patrol/export">导出配置 JSON</a>
+    <form method="post" action="/admin/alerts/patrol/reset" style="display:inline;margin:0">
+      <input type="hidden" name="section" value="services" />
+      <button type="submit" style="background:var(--surface);color:var(--tx2);border:1px solid var(--line)"
+        onclick="return confirm('恢复四项巡检项明细为默认（全部启用、阈值 3000）？');">恢复巡检项默认</button>
+    </form>
+  </div>
+  <form method="post" action="/admin/alerts/patrol/import" style="margin-top:12px">
+    <label class="f" for="impjson">导入配置 JSON（覆盖三分区）</label>
+    <textarea id="impjson" name="payload" rows="6" class="mono" placeholder='{{"schema_version":1,"patrol":{{...}},"services":{{...}},"templates":{{...}}}}'></textarea>
+    <div class="tpl-act">
+      <button type="submit">导入配置</button>
+      <span class="hint" style="margin:0">导入会覆盖当前全部巡检计划、巡检项明细与消息模板。</span>
+    </div>
+  </form>
+</div>
+{_CFG_JS}"""
+    return _shell_html("alerts", body)
+
+
+_CFG_JS = """<script>
+function _suggestTimes(){
+  try{
+    var n=parseInt(document.getElementById('pcount').value,10);
+    if(!(n>=1&&n<=24))return;
+    var out=[],base=8*60+30;
+    for(var i=0;i<n;i++){
+      var m=(base+Math.round(i*1440/n))%1440;
+      out.push(('0'+Math.floor(m/60)).slice(-2)+':'+('0'+(m%60)).slice(-2));
+    }
+    out.sort();
+    document.getElementById('ptimes').value=out.join(', ');
+  }catch(e){}
+}
+</script>"""
+
+
+_TPL_META = (
+    ("test", "后台测试消息", ("stamp",), {"stamp": "2026-12-18 10:00:00"}),
+    ("daily_summary", "每日巡检摘要", ("date", "ok_count", "total", "calls", "fails", "err_top"),
+     {"date": "2026-12-18", "ok_count": "4", "total": "4", "calls": "128", "fails": "2", "err_top": "503×2"}),
+    ("alert_trigger", "异常告警", ("name", "code", "stage", "ts", "detail"),
+     {"name": "出门证", "code": "503", "stage": "719.probe", "ts": "12-18 10:00",
+      "detail": "读不到主表 formtable_main_719 · 连续失败 2 次"}),
+    ("alert_recover", "恢复通知", ("name", "ts"), {"name": "出门证", "ts": "12-18 10:10"}),
+    ("alert_ack", "人工确认通知", ("name", "operator", "ts"),
+     {"name": "出门证", "operator": "huyn", "ts": "12-18 10:05"}),
+)
+
+
+def _tpl_preview(tpl_id: str, body: str) -> str:
+    """示例数据渲染预览（不发送）；渲染异常返回占位文案。"""
+    import notify
+    meta = next((m for m in _TPL_META if m[0] == tpl_id), None)
+    sample = meta[3] if meta else {}
+    try:
+        return notify._render_body(body if isinstance(body, str) else "", sample)
+    except Exception:
+        return "（预览失败）"
+
+
+def _render_templates(msg: str = "", msg_kind: str = "err", preview_id: str = "", preview_body: str = "") -> str:
+    """R-14 消息模板中心：5 个模板卡片（编辑区 + 变量说明 + 示例预览 + 保存/恢复默认）。"""
+    import console_config as _cc
+
+    cfg = _cc.load_config()
+    tpls = cfg.get("templates") or {}
+    msg_html = f'<div class="msg {escape(msg_kind)}">{escape(msg)}</div>' if msg else ""
+    degraded = ""
+    if cfg.get("_degraded"):
+        degraded = ('<div class="msg err">配置存在非法内容，已逐项回落默认模板：'
+                    + escape("；".join(cfg.get("_errors") or [])[:300]) + "</div>")
+
+    cards = []
+    for tpl_id, label, vars_, _sample in _TPL_META:
+        cur = str(tpls.get(tpl_id) or _cc.DEFAULT_TEMPLATES.get(tpl_id) or "")
+        default_body = str(_cc.DEFAULT_TEMPLATES.get(tpl_id) or "")
+        is_default = (cur == default_body)
+        shown = preview_body if (preview_id == tpl_id and preview_body) else cur
+        prev = _tpl_preview(tpl_id, shown)
+        vhtml = "".join(f"<code>{{{escape(v)}}}</code>" for v in vars_)
+        big = tpl_id in ("daily_summary", "alert_trigger")
+        rows_attr = "4" if big else "2"
+        cards.append(f"""
+<div class="card" style="margin-bottom:16px">
+  <h3>{escape(label)} <span class="legend"><code>{escape(tpl_id)}</code> · {'内置默认' if is_default else '已自定义'}</span></h3>
+  <form method="post" action="/admin/alerts/templates/save">
+    <input type="hidden" name="tpl_id" value="{escape(tpl_id)}" />
+    <label class="f" for="tpl_{escape(tpl_id)}" style="margin-top:0">模板正文（≤500 字，变量占位符格式 <code>{{key}}</code>）</label>
+    <textarea id="tpl_{escape(tpl_id)}" name="body" rows="{rows_attr}" maxlength="500">{escape(shown)}</textarea>
+    <p class="tplvars">可用变量：{vhtml}（未知变量原样保留；空值替空串；<code>{{detail}}</code> 截断 300 字并去控制字符/换行）</p>
+    <p class="hint" style="margin:8px 0 0">示例数据渲染预览：</p>
+    <div class="preview">{escape(prev)}</div>
+    <div class="tpl-act">
+      <button type="submit" name="action" value="save">保存模板</button>
+      <button type="submit" name="action" value="preview" style="background:var(--surface);color:var(--tx2);border:1px solid var(--line)">预览</button>
+      <button type="submit" name="action" value="reset" style="background:var(--bad-soft);color:var(--bad);border:1px solid var(--bad-border)"
+        onclick="return confirm('恢复该模板为内置默认？');">恢复默认</button>
+    </div>
+  </form>
+</div>""")
+
+    body = f"""
+{_alerts_subtabs("templates")}
+{msg_html}{degraded}
+<p class="hint" style="margin:0 0 14px">模板写 logs/console_config.json（R-16），保存后即时生效、无需重启；配置缺失/损坏/正文非法时自动回落内置默认，不影响消息发送。默认模板与现网文案一致。默认正文可随时「恢复默认」找回。</p>
+{''.join(cards)}"""
+    return _shell_html("alerts", body)
+
+
 def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
     """R-02 告警页：通道状态 + 测试按钮 + R-11 在线配置 + 告警记录（按服务/事件筛选）+ 每条确认。"""
     import notify
@@ -1472,14 +2030,14 @@ def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
     guide = ""
     if not (st["enabled"] and st["configured"]):
         guide = """
-<div class="card" style="margin-bottom:16px;border-color:rgba(251,191,36,.38)">
+<div class="card" style="margin-bottom:16px;border-color:var(--warn-border)">
   <h3>告警通道尚未就绪（可用上方「告警配置」直接改，或在 .env 改后重启 worker）</h3>
-  <p class="hint" style="margin:0;color:#cbd9ee">泛微 E9 口径（.env）：<code>EXIT_OA_MSG_ENABLED=1</code>、<code>EXIT_OA_MSG_URL</code>（OA 根地址 http://host:port，自动补 /api/ec/dev/...）、
+  <p class="hint" style="margin:0;color:var(--tx2)">泛微 E9 口径（.env）：<code>EXIT_OA_MSG_ENABLED=1</code>、<code>EXIT_OA_MSG_URL</code>（OA 根地址 http://host:port，自动补 /api/ec/dev/...）、
   <code>EXIT_OA_MSG_APPID</code>（OA 库 ECOLOGY_BIZ_EC.APPID）、<code>EXIT_OA_MSG_CODE</code>（消息来源对外 code，即 ECOLOGY_MESSAGE_TYPE.typecode）、
   <code>EXIT_OA_MSG_SENDER</code>（创建人 creater：系统 id/登录名/工号/姓名）、<code>EXIT_OA_MSG_RECEIVERS</code>（接收人 userIdList，逗号分隔）。
   <code>EXIT_OA_MSG_TOKEN_URL</code> 留空即可（默认取 URL 的 scheme://host:port）；<code>EXIT_OA_MSG_CPK</code> 留空按 123。
   token 由 regist + applytoken 自动换取并缓存。备用 Webhook 填 <code>EXIT_ALERT_WEBHOOK_URL</code>。启用开关/接收人/阈值/冷却/Webhook 都可在上方表单直接保存（写 .env 并本进程热生效）。</p>
-  <p class="hint" style="margin:8px 0 0;color:#9fb4d0">OA 侧配置位置：<b>后台 → 应用中心 → 消息中心 → 消息类型设置</b>（相关菜单：消息中心配置 / 提醒设置维护 / 消息推送日志）。
+  <p class="hint" style="margin:8px 0 0;color:var(--muted)">OA 侧配置位置：<b>后台 → 应用中心 → 消息中心 → 消息类型设置</b>（相关菜单：消息中心配置 / 提醒设置维护 / 消息推送日志）。
   注意：该入口在「应用中心」(relatedModuleId=28)，不在「集成中心 → 功能集成」里，后者十二项都不用于普通 OA 消息推送。
   两项前置缺一不可：<b>APPID 必须已在 ECOLOGY_BIZ_EC 存在</b>（否则 regist 报「注册失败没有在找到正确的APPID」）；
   <b>消息来源 code 必须已在 ECOLOGY_MESSAGE_TYPE 建好</b>（否则发消息报「无法找到自定义消息来源,请检查配置」）。
@@ -1505,7 +2063,7 @@ def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
             for r in rows
         )
     else:
-        body_rows = '<tr><td colspan="10" style="text-align:center;color:#5f7698;padding:20px">暂无告警记录（探针每轮检测后由状态机自动写入）</td></tr>'
+        body_rows = '<tr><td colspan="10" class="empty">暂无告警记录（探针每轮检测后由状态机自动写入）</td></tr>'
 
     opts_svc = "".join(
         f'<option value="{escape(s)}"{" selected" if s == svc else ""}>{escape(label)}</option>'
@@ -1537,9 +2095,10 @@ def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
 </div>"""
 
     body = f"""
+{_alerts_subtabs("alerts")}
 <div class="card" style="margin-bottom:16px">
   <h3>告警通道 {'' if st['enabled'] else '<span class="tag warn">干跑模式</span>'}</h3>
-  <p style="margin:0 0 8px;font-size:13px;color:#cfe0f5">{chan}</p>
+  <p style="margin:0 0 8px;font-size:13px;color:var(--tx)">{chan}</p>
   <p class="hint" style="margin:0 0 6px">{escape(rule_txt)}</p>
   <p class="hint" style="margin:0 0 12px">{escape(last_txt)}</p>
   <form method="post" action="/admin/alerts/test" style="display:inline-flex;gap:10px;align-items:center;margin:0">
@@ -1579,6 +2138,13 @@ def _render_login_or_shell(data: dict) -> str:
     if tab == "logs":
         return _render_logs(data, request.args)
     if tab == "alerts":
+        sub = (request.args.get("sub") or "").strip().lower()
+        msg = (request.args.get("msg") or "").strip()
+        kind = "ok" if request.args.get("kind") == "ok" else "err"
+        if sub == "patrol":
+            return _render_patrol(msg, kind)
+        if sub == "templates":
+            return _render_templates(msg, kind)
         return _render_alerts()
     return _render_settings()
 
@@ -1694,6 +2260,150 @@ def admin_services_try_run():
     if wants_json:
         return jsonify(res), (200 if res.get("ok") else 400)
     return _render_services(_build_dashboard_data(), try_res=res)
+
+
+def _patrol_form_plan(form) -> tuple:
+    """解析巡检计划表单 → (data, err)。times 支持中英文逗号/空格分隔。"""
+    try:
+        cnt = int(str(form.get("count") or "").strip())
+    except (TypeError, ValueError):
+        return None, "每日巡检次数需为 1~24 的整数"
+    raw_times = str(form.get("times") or "").replace("，", ",").replace("；", ",").replace(";", ",")
+    times = [t.strip() for t in raw_times.replace(" ", ",").split(",") if t.strip()]
+    data = {"count": cnt, "times": times,
+            "host_alert_enabled": form.get("host_alert_enabled") in ("1", "on", "true", "yes")}
+    return data, ""
+
+
+def _svc_form_data(form) -> dict:
+    """巡检项表单 → 六字段 dict（布尔字段以勾选为准，数字字段交给 console_config 校验）。"""
+    try:
+        slow = int(str(form.get("slow_ms") or "").strip())
+    except (TypeError, ValueError):
+        slow = str(form.get("slow_ms") or "").strip()
+    return {
+        "display_name": str(form.get("display_name") or "").strip(),
+        "enabled_check": form.get("enabled_check") in ("1", "on", "true", "yes"),
+        "enabled_alert": form.get("enabled_alert") in ("1", "on", "true", "yes"),
+        "slow_ms": slow,
+        "note": str(form.get("note") or ""),
+        "in_daily_summary": form.get("in_daily_summary") in ("1", "on", "true", "yes"),
+    }
+
+
+@console_bp.route("/admin/alerts/patrol/config", methods=["POST"])
+def admin_patrol_config():
+    """R-13 保存每日巡检计划（次数/时间点/宿主机告警开关）。"""
+    guard = _alerts_write_guard()
+    if guard is not None:
+        return guard
+    import console_config as _cc
+
+    if (request.form.get("action") or "").strip() == "reset":
+        ok, msg = _cc.reset_section("patrol", operator=_cfg_operator(), ip=request.remote_addr or "")
+        return _render_patrol(("巡检计划" + msg) if ok else ("恢复默认失败：" + msg), "ok" if ok else "err"), (200 if ok else 400)
+    data, err = _patrol_form_plan(request.form)
+    if err:
+        return _render_patrol(err, "err"), 400
+    ok, msg = _cc.save_section("patrol", data, operator=_cfg_operator(), ip=request.remote_addr or "")
+    if ok:
+        return _render_patrol(f"巡检计划已保存（每天 {data['count']} 次：{', '.join(sorted(data['times']))}），下一轮探针生效。", "ok")
+    return _render_patrol("保存失败：" + msg, "err"), 400
+
+
+@console_bp.route("/admin/alerts/patrol/services", methods=["POST"])
+def admin_patrol_services():
+    """R-13 保存单个巡检项明细（display_name/enabled_check/enabled_alert/slow_ms/note/in_daily_summary）。"""
+    guard = _alerts_write_guard()
+    if guard is not None:
+        return guard
+    import console_config as _cc
+
+    key = (request.form.get("service") or "").strip()
+    if key not in _cc.SERVICE_KEYS:
+        return _render_patrol("未知巡检项", "err"), 400
+    ok, msg = _cc.save_section("services", {key: _svc_form_data(request.form)},
+                               operator=_cfg_operator(), ip=request.remote_addr or "")
+    if ok:
+        return _render_patrol(f"巡检项 #{key} 配置已保存，下一轮探针生效。", "ok")
+    return _render_patrol(f"巡检项 #{key} 保存失败：{msg}", "err"), 400
+
+
+@console_bp.route("/admin/alerts/patrol/reset", methods=["POST"])
+def admin_patrol_reset():
+    """R-13 恢复某分区默认（patrol / services / templates）。"""
+    guard = _alerts_write_guard()
+    if guard is not None:
+        return guard
+    import console_config as _cc
+
+    section = (request.form.get("section") or "").strip()
+    if section not in ("patrol", "services"):
+        return _render_patrol("未知分区", "err"), 400
+    ok, msg = _cc.reset_section(section, operator=_cfg_operator(), ip=request.remote_addr or "")
+    label = "巡检计划" if section == "patrol" else "四项巡检项明细"
+    if ok:
+        return _render_patrol(label + "已恢复默认，下一轮探针生效。", "ok")
+    return _render_patrol("恢复默认失败：" + msg, "err"), 400
+
+
+@console_bp.route("/admin/alerts/patrol/import", methods=["POST"])
+def admin_patrol_import():
+    """R-13 导入整份配置 JSON（三分区全覆盖校验，非法整体拒绝）。"""
+    guard = _alerts_write_guard()
+    if guard is not None:
+        return guard
+    import console_config as _cc
+
+    text = str(request.form.get("payload") or "")
+    if len(text) > 20000:
+        return _render_patrol("导入内容过大（上限 20000 字）", "err"), 400
+    ok, msg = _cc.import_config(text, operator=_cfg_operator(), ip=request.remote_addr or "")
+    if ok:
+        return _render_patrol("配置已导入并生效。", "ok")
+    return _render_patrol("导入失败：" + msg, "err"), 400
+
+
+@console_bp.route("/admin/alerts/patrol/export", methods=["GET"])
+def admin_patrol_export():
+    """R-13 导出整份配置 JSON（只读，不落盘）。"""
+    if not is_admin_allowed():
+        return redirect("/admin/login")
+    import console_config as _cc
+
+    fn = f"console_config_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    return Response(_cc.export_config(), mimetype="application/json; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+@console_bp.route("/admin/alerts/templates/save", methods=["POST"])
+def admin_templates_save():
+    """R-14 保存 / 预览 / 恢复单个消息模板。"""
+    guard = _alerts_write_guard()
+    if guard is not None:
+        return guard
+    import console_config as _cc
+
+    tpl_id = (request.form.get("tpl_id") or "").strip()
+    body = str(request.form.get("body") or "")
+    action = (request.form.get("action") or "save").strip()
+    if tpl_id not in _cc.TEMPLATE_IDS:
+        return _render_templates("未知模板 id", "err"), 400
+    if action == "preview":
+        if len(body) > 500:
+            return _render_templates("预览失败：模板不能超过 500 字", "err", tpl_id, body[:500]), 400
+        return _render_templates("以下为示例数据渲染结果（未保存、未发送）。", "ok", tpl_id, body)
+    if action == "reset":
+        # 逐模板恢复：只把该模板写回内置默认正文，不连带重置其它已自定义模板
+        ok, msg = _cc.save_section("templates", {tpl_id: _cc.DEFAULT_TEMPLATES[tpl_id]},
+                                   operator=_cfg_operator(), ip=request.remote_addr or "")
+        if not ok:
+            return _render_templates("恢复默认失败：" + msg, "err"), 400
+        return _render_templates(f"模板 {tpl_id} 已恢复为内置默认。", "ok")
+    ok, msg = _cc.save_section("templates", {tpl_id: body}, operator=_cfg_operator(), ip=request.remote_addr or "")
+    if ok:
+        return _render_templates(f"模板 {tpl_id} 已保存，下一次发送即时生效。", "ok")
+    return _render_templates(f"保存失败：{msg}", "err", tpl_id, body), 400
 
 
 def _url_quote(v: str) -> str:

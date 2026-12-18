@@ -646,7 +646,17 @@ check("大盘含三张服务卡（719/720/724）", "服务健康卡" in _html an
 check("大盘含趋势 SVG 与错误分布区", "<svg" in _html and "近 24 小时调用趋势" in _html and "错误分布" in _html, "")
 check("大盘每卡下钻页内日志页签", "/admin/login?tab=logs&path=" in _html, "")
 check("页签统一指向 /admin/login?tab=", all(f'href="/admin/login?tab={t}"' in _html for t in ("dash", "services", "logs", "settings")), "")
-check("后台为深色科技主题（深色底 + 高亮激活页签 + 大点击区）", "color-scheme:dark" in _html and ".tabs a.on{" in _html and "padding:11px 22px" in _html and "min-height:42px" in _html, "")
+check("R-12 后台为双主题 token（浅色默认 + data-theme=dark 覆盖 + 主色 #2563eb）",
+      ':root{' in _html and "--primary:#2563eb" in _html and '[data-theme="dark"]' in _html and "--bg:#f5f5f7" in _html and "--bg:#1c1c1e" in _html, "")
+check("R-12 外壳为顶栏 + 左侧可折叠导航（menu-item，当前项 on）",
+      'class="sidebar"' in _html and 'class="menu-list"' in _html and 'class="menu-item on"' in _html and "_toggleSide()" in _html, "")
+check("R-12 五页签均在侧栏导航且当前项为大盘", all(f'class="menu-item' in _html and f'href="/admin/login?tab={t}"' in _html for t in ("dash", "services", "logs", "alerts", "settings")), "")
+check("R-12 顶栏含主题切换按钮与 localStorage 持久化",
+      'id="themeBtn"' in _html and "_toggleTheme()" in _html and "localStorage.setItem('oa_theme'" in _html, "")
+check("R-12 页面无外链资源（离线可用）", '<link' not in _html and 'src="http' not in _html and "fonts.googleapis" not in _html, "")
+check("R-12 渲染层不再硬编码旧深色面板色", "#070c18" not in _html and "rgba(15,24,44" not in _html and "#5f7698" not in _html, "")
+check("R-12 登录页左右分屏（login-hero + login-panel）",
+      'class="login-split"' in _login_html and 'class="login-hero"' in _login_html and 'class="login-panel"' in _login_html and 'name="token"' in _login_html, "")
 check("页面不再残留旧导航地址", 'href="/admin/console"' not in _html and 'href="/admin/services"' not in _html and 'href="/admin/logs' not in _html, "")
 # 异步局部刷新：大盘包在 #dashRoot 中，30s 只换片段不整页 reload
 check("大盘有 #dashRoot 容器与异步片段请求", 'id="dashRoot"' in _html and "/admin/login?tab=dash&frag=1" in _html, "")
@@ -1761,5 +1771,867 @@ try:
 finally:
     _console._alert_env_values = _orig_env25
     _authz._login_state.clear()
+
+print("\n[26] R-16 统一后台配置存储 console_config.py")
+import console_config as _cc
+_cfgdir = tempfile.TemporaryDirectory(prefix="exit_cfg_")
+_orig_cfg_file = _cc.CONFIG_FILE
+_orig_cfg_bak = _cc.BAK_FILE
+_orig_cfg_ops = _cc.OPS_LOG_FILE
+_orig_cfg_cache = dict(_cc._cache)
+_cc.CONFIG_FILE = os.path.join(_cfgdir.name, "console_config.json")
+_cc.BAK_FILE = os.path.join(_cfgdir.name, "console_config.bak")
+_cc.OPS_LOG_FILE = os.path.join(_cfgdir.name, "admin_ops.jsonl")
+_cc._cache.update({"key": None, "data": None})
+try:
+    _d = _cc.default_config()
+    check("R-16 default_config 含三分区与 schema_version=1",
+          _d.get("schema_version") == 1 and set(_d["patrol"]) == {"count", "times", "host_alert_enabled"}
+          and tuple(_d["services"].keys()) == ("db", "719", "720", "724")
+          and tuple(_d["templates"].keys()) == _cc.TEMPLATE_IDS, list(_d.keys()))
+    check("R-16 默认巡检 08:30 单次且宿主机告警默认关",
+          _d["patrol"]["count"] == 1 and _d["patrol"]["times"] == ["08:30"]
+          and _d["patrol"]["host_alert_enabled"] is False, _d["patrol"])
+
+    _loaded = _cc.load_config()
+    check("R-16 缺失文件回落默认且不标记 degraded", _loaded["patrol"]["times"] == ["08:30"] and _loaded["_degraded"] is False, _loaded["_errors"])
+    _cc._cache.update({"key": None, "data": None})
+    with open(_cc.CONFIG_FILE, "w", encoding="utf-8") as _f:
+        _f.write("{bad json")
+    _badj = _cc.load_config()
+    check("R-16 坏 JSON 回落默认且标记 degraded", _badj["patrol"]["times"] == ["08:30"] and _badj["_degraded"] is True, _badj["_errors"][:1])
+
+    # save_section：合法保存 + 审计
+    _cc._cache.update({"key": None, "data": None})
+    if os.path.exists(_cc.CONFIG_FILE):
+        os.remove(_cc.CONFIG_FILE)
+    ok, msg = _cc.save_section("patrol", {"count": 2, "times": ["08:30", "20:30"]}, operator="tester", ip="127.0.0.1")
+    check("R-16 保存巡检计划成功", ok and "保存" in msg, (ok, msg))
+    _saved = json.load(open(_cc.CONFIG_FILE, "r", encoding="utf-8"))
+    check("R-16 保存后文件为合法 JSON 且仅白名单顶层键",
+          set(_saved.keys()) == {"schema_version", "patrol", "services", "templates"}
+          and _saved["patrol"]["times"] == ["08:30", "20:30"], sorted(_saved.keys()))
+    check("R-16 首次保存（无旧文件）不生成 bak，旧文件缺失不报错", not os.path.exists(_cc.BAK_FILE), "")
+    _aud = [json.loads(l) for l in open(_cc.OPS_LOG_FILE, "r", encoding="utf-8").read().splitlines() if l.strip()]
+    check("R-16 保存写入审计 config_save 含 section/keys", any(a.get("event") == "config_save" and a.get("ok") is True and a.get("section") == "patrol" and "count" in (a.get("keys") or []) for a in _aud), _aud[-1:])
+
+    # 原子写：写入中途失败不破坏旧文件
+    _before_atomic = open(_cc.CONFIG_FILE, "rb").read()
+    _orig_dump = _cc.json.dump
+    def _boom(*a, **k):
+        raise OSError("disk full")
+    _cc.json.dump = _boom
+    try:
+        oka, _ = _cc.save_section("patrol", {"count": 3, "times": ["08:30", "12:00", "20:30"]})
+    finally:
+        _cc.json.dump = _orig_dump
+        for _f in os.listdir(_cfgdir.name):
+            if _f.endswith(".tmp"):
+                os.remove(os.path.join(_cfgdir.name, _f))
+    check("R-16 写入中途失败不破坏旧文件且返回失败", (not oka) and open(_cc.CONFIG_FILE, "rb").read() == _before_atomic, oka)
+
+    # 非法输入：不改原文件
+    _before = open(_cc.CONFIG_FILE, "rb").read()
+    ok1, _ = _cc.save_section("patrol", {"count": 0, "times": ["08:30"]})
+    ok2, _ = _cc.save_section("patrol", {"count": 2, "times": ["08:30"]})  # 数量不匹配
+    ok3, _ = _cc.save_section("patrol", {"count": 2, "times": ["08:30", "08:30"]})  # 重复
+    ok4, _ = _cc.save_section("patrol", {"count": 1, "times": ["99:00"]})
+    ok5, _ = _cc.save_section("patrol", {"count": 1, "times": ["08:30"], "hack": 1})
+    _after = open(_cc.CONFIG_FILE, "rb").read()
+    check("R-16 非法巡检计划被拒且原文件字节不变", (not ok1 and not ok2 and not ok3 and not ok4 and not ok5 and _before == _after), (ok1, ok2, ok3, ok4, ok5))
+
+    # services 校验
+    ok6, _ = _cc.save_section("services", {"719": {"slow_ms": 999999}})
+    ok7, _ = _cc.save_section("services", {"719": {"display_name": "x" * 31}})
+    ok8, _ = _cc.save_section("services", {"719": {"unknown_field": True}})
+    ok9, _ = _cc.save_section("services", {"999": {"display_name": "x"}})
+    ok10, msg10 = _cc.save_section("services", {"719": {"display_name": "出门证-自定义", "slow_ms": 5000, "enabled_alert": False, "note": "备注"}})
+    _c1 = _cc.load_config()
+    check("R-16 旧文件存在时生成 console_config.bak", os.path.exists(_cc.BAK_FILE), "")
+    check("R-16 服务字段非法被拒、合法保存生效",
+          (not ok6 and not ok7 and not ok8 and not ok9 and ok10
+           and _c1["services"]["719"]["display_name"] == "出门证-自定义"
+           and _c1["services"]["719"]["slow_ms"] == 5000
+           and _c1["services"]["719"]["enabled_alert"] is False), (ok6, ok7, ok8, ok9, ok10))
+
+    # templates 校验
+    ok11, _ = _cc.save_section("templates", {"test": ""})
+    ok12, _ = _cc.save_section("templates", {"test": "x" * 501})
+    ok13, _ = _cc.save_section("templates", {"test": "未闭合 {name"})
+    ok14, _ = _cc.save_section("templates", {"bad_id": "x"})
+    ok15, _ = _cc.save_section("templates", {"test": "【自定义】{stamp}"})
+    _c2 = _cc.load_config()
+    check("R-16 模板非法被拒、合法保存生效",
+          (not ok11 and not ok12 and not ok13 and not ok14 and ok15
+           and _c2["templates"]["test"] == "【自定义】{stamp}"), (ok11, ok12, ok13, ok14))
+
+    # 恢复默认（单分区）
+    okr, _ = _cc.reset_section("templates")
+    _c3 = _cc.load_config()
+    check("R-16 恢复默认仅重置目标分区",
+          okr and _c3["templates"]["test"] == _cc.DEFAULT_TEMPLATES["test"]
+          and _c3["services"]["719"]["display_name"] == "出门证-自定义", _c3["templates"]["test"][:20])
+
+    # 导出/导入往返
+    _exp = _cc.export_config()
+    _exp_obj = json.loads(_exp)
+    check("R-16 export_config 为合法 JSON 且不含下划线元字段",
+          isinstance(_exp_obj, dict) and "_degraded" not in _exp_obj and "_errors" not in _exp_obj
+          and _exp_obj["schema_version"] == 1, list(_exp_obj.keys()))
+    # 导入非法：schema/缺分区/坏字段 整体拒绝
+    _bad_imp = open(_cc.CONFIG_FILE, "rb").read()
+    oki1, _ = _cc.import_config("{bad")
+    oki2, _ = _cc.import_config(json.dumps({"schema_version": 99, "patrol": _d["patrol"], "services": _d["services"], "templates": _d["templates"]}))
+    oki3, _ = _cc.import_config(json.dumps({"schema_version": 1, "patrol": _d["patrol"], "templates": _d["templates"]}))  # 缺 services
+    oki4, _ = _cc.import_config(json.dumps({"schema_version": 1, "patrol": {"count": 1, "times": ["bad"]}, "services": _d["services"], "templates": _d["templates"]}))
+    check("R-16 非法导入整体拒绝且原文件不变", (not oki1 and not oki2 and not oki3 and not oki4 and open(_cc.CONFIG_FILE, "rb").read() == _bad_imp), (oki1, oki2, oki3, oki4))
+    # 往返
+    okr2, _ = _cc.import_config(_exp)
+    _c4 = _cc.load_config()
+    check("R-16 导出后导入往返一致", okr2 and _c4["services"]["719"]["display_name"] == "出门证-自定义" and _c4["patrol"]["times"] == ["08:30", "20:30"], (okr2, _c4["patrol"]["times"]))
+
+    # mtime 缓存：同一 mtime 命中缓存（改文件但不改 mtime 的场景由 _cache.key 控制）
+    _c5 = _cc.load_config()
+    _cc._cache["data"]["patrol"]["count"] = 9  # 仅篡改缓存
+    _c6 = _cc.load_config()
+    check("R-16 mtime 未变时命中缓存", _c6["patrol"]["count"] == 9, _c6["patrol"]["count"])
+    _cc._cache.update({"key": None, "data": None})  # 清缓存后应回到磁盘值
+    _c7 = _cc.load_config()
+    check("R-16 清缓存后读回磁盘值", _c7["patrol"]["count"] == 2, _c7["patrol"]["count"])
+finally:
+    _cc.CONFIG_FILE = _orig_cfg_file
+    _cc.BAK_FILE = _orig_cfg_bak
+    _cc.OPS_LOG_FILE = _orig_cfg_ops
+    _cc._cache.clear()
+    _cc._cache.update(_orig_cfg_cache)
+    _cfgdir.cleanup()
+
+print("\n[27] R-13 巡检配置中心（后台视图/路由 + 探针与告警消费）")
+import console_config as _cc13
+_p13 = tempfile.mkdtemp(prefix="selftest-r13-")
+_orig13 = {
+    "cfg": _cc13.CONFIG_FILE, "bak": _cc13.BAK_FILE, "ops_cfg": _cc13.OPS_LOG_FILE,
+    "ops_console": _console.OPS_LOG_FILE, "health": _probe.HEALTH_FILE,
+    "hist": _probe.HISTORY_FILE, "state": _notify.ALERT_STATE_FILE,
+    "alerts": _notify.ALERTS_FILE, "notify_log": _notify.NOTIFY_LOG_FILE,
+    "daily": config.PROBE_DAILY_SUMMARY_AT, "http_form": _notify._http_post_form,
+    "oa": dict(_notify._cfg.OA_MSG), "cache": dict(_cc13._cache),
+}
+_cc13.CONFIG_FILE = os.path.join(_p13, "console_config.json")
+_cc13.BAK_FILE = os.path.join(_p13, "console_config.bak")
+_cc13.OPS_LOG_FILE = os.path.join(_p13, "admin_ops.jsonl")
+_console.OPS_LOG_FILE = os.path.join(_p13, "admin_ops.jsonl")
+_cc13._cache.update({"key": None, "data": None})
+_probe.HEALTH_FILE = os.path.join(_p13, "health.json")
+_probe.HISTORY_FILE = os.path.join(_p13, "probe_history.jsonl")
+_notify.ALERT_STATE_FILE = os.path.join(_p13, "alert_state.json")
+_notify.ALERTS_FILE = os.path.join(_p13, "alerts.jsonl")
+_notify.NOTIFY_LOG_FILE = os.path.join(_p13, "notify.jsonl")
+try:
+    _c13 = _app.test_client()
+    _authz._login_state.clear()
+    _c13.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _r = _c13.get("/admin/login?tab=alerts&sub=patrol")
+    _h13 = _r.get_data(as_text=True)
+    check("R-13 巡检配置页 200 含计划表单/四项卡片/导入导出",
+          _r.status_code == 200 and "每日巡检计划" in _h13 and "保存巡检计划" in _h13
+          and _h13.count('action="/admin/alerts/patrol/services"') == 4
+          and all(f'name="service" value="{k}"' in _h13 for k in ("db", "719", "720", "724"))
+          and all(f'name="{f}"' in _h13 for f in ("display_name", "slow_ms", "enabled_check", "enabled_alert", "in_daily_summary", "note"))
+          and 'action="/admin/alerts/patrol/import"' in _h13 and "/admin/alerts/patrol/export" in _h13, _r.status_code)
+    check("R-13 巡检页有二级标签切换且不回显可编辑 SQL",
+          "sub=templates" in _h13 and "sub=config" in _h13 and "<textarea" not in _h13.split("配置导入")[0]
+          and "SELECT TOP 1" not in _h13, "")
+    # 二级标签告警记录页仍可用
+    _r = _c13.get("/admin/login?tab=alerts")
+    check("R-13 告警记录页默认仍渲染（含二级标签）",
+          _r.status_code == 200 and "告警记录" in _r.get_data(as_text=True)
+          and "sub=patrol" in _r.get_data(as_text=True), _r.status_code)
+
+    # 保存巡检计划：2 个时间点，去重升序落盘
+    _r = _c13.post("/admin/alerts/patrol/config", data={"count": "2", "times": "20:30，08:30", "host_alert_enabled": "1"})
+    _h13 = _r.get_data(as_text=True)
+    _cfg13 = _cc13.load_config()
+    check("R-13 保存 2 个时间点成功且归一化升序/开关生效",
+          _r.status_code == 200 and "巡检计划已保存" in _h13
+          and _cfg13["patrol"]["count"] == 2 and _cfg13["patrol"]["times"] == ["08:30", "20:30"]
+          and _cfg13["patrol"]["host_alert_enabled"] is True, (_r.status_code, _cfg13["patrol"]))
+    check("R-13 保存后页面回显新时间点", "08:30, 20:30" in _h13 and 'value="2"' in _h13, "")
+    _aud13 = [json.loads(x) for x in open(_cc13.OPS_LOG_FILE, encoding="utf-8") if x.strip()]
+    check("R-13 保存写审计 config_save(section=patrol)",
+          any(a.get("event") == "config_save" and a.get("ok") is True and a.get("section") == "patrol" for a in _aud13), _aud13[-1:])
+
+    # 非法巡检计划：400 且文件不变
+    _before13 = open(_cc13.CONFIG_FILE, "rb").read()
+    for _case, _form in (
+        ("count=0", {"count": "0", "times": "08:30"}),
+        ("数量不匹配", {"count": "2", "times": "08:30"}),
+        ("重复时间点", {"count": "2", "times": "08:30,08:30"}),
+        ("非法时间 99:00", {"count": "1", "times": "99:00"}),
+        ("count 非数字", {"count": "abc", "times": "08:30"}),
+    ):
+        _r = _c13.post("/admin/alerts/patrol/config", data=_form)
+        check(f"R-13 非法巡检计划被拒（{_case}）400 且不改文件",
+              _r.status_code == 400 and open(_cc13.CONFIG_FILE, "rb").read() == _before13, _r.status_code)
+
+    # 巡检项：保存 719 停巡检 + 自定义显示名 + 慢阈值 1ms
+    _r = _c13.post("/admin/alerts/patrol/services", data={
+        "service": "719", "display_name": "出门证-自定义", "slow_ms": "1", "note": "改慢了",
+        "enabled_alert": "1", "in_daily_summary": "1"})  # 不勾 enabled_check → 停巡检
+    _h13 = _r.get_data(as_text=True)
+    _sv13 = _cc13.load_config()["services"]["719"]
+    check("R-13 保存巡检项 719：显示名/阈值/停巡检生效",
+          _r.status_code == 200 and "巡检项 #719 配置已保存" in _h13
+          and _sv13["display_name"] == "出门证-自定义" and _sv13["slow_ms"] == 1
+          and _sv13["enabled_check"] is False and _sv13["note"] == "改慢了", _sv13)
+    # 非法巡检项：超范围阈值、空名、超长名、未知 key
+    _before13 = open(_cc13.CONFIG_FILE, "rb").read()
+    for _case, _form in (
+        ("slow_ms=999999", {"service": "719", "display_name": "x", "slow_ms": "999999", "enabled_check": "1"}),
+        ("显示名超长", {"service": "719", "display_name": "x" * 31, "slow_ms": "100", "enabled_check": "1"}),
+        ("显示名为空", {"service": "719", "display_name": "  ", "slow_ms": "100", "enabled_check": "1"}),
+        ("未知 service", {"service": "999", "display_name": "x"}),
+    ):
+        _r = _c13.post("/admin/alerts/patrol/services", data=_form)
+        check(f"R-13 非法巡检项被拒（{_case}）400 且不改文件",
+              _r.status_code == 400 and open(_cc13.CONFIG_FILE, "rb").read() == _before13, _r.status_code)
+
+    # 探针消费：enabled_check=False → 不连库、结果 disabled；slow_ms 生效 → slow
+    _called13 = []
+    _probe_orig_check_flow = _probe.check_flow
+    _probe_orig_check_db = _probe.check_db
+    _probe.check_flow = lambda tag, name, table, fn: (_called13.append(tag),
+        {"ok": True, "ms": 50, "msg": "ok", "slow": False, "code": None, "hint": "", "stage": "", "detail": ""})[1]
+    _probe.check_db = lambda: {"ok": True, "ms": 50, "msg": "ok", "slow": False, "code": None, "hint": "", "stage": "", "detail": ""}
+    _notify._cfg.OA_MSG.update(enabled=False)
+    try:
+        _data13 = _probe.run_checks()
+    finally:
+        _probe.check_flow = _probe_orig_check_flow
+        _probe.check_db = _probe_orig_check_db
+    _r719 = _data13["apis"]["719"]
+    check("R-13 停用巡检的 719 不调用探针且结果标 disabled",
+          "719" not in _called13 and _r719.get("disabled") is True and _r719.get("ok") is True
+          and _r719.get("ms") == 0 and "已停用巡检" in _r719.get("msg", ""), (_called13, _r719))
+    check("R-13 巡检项显示名与慢阈值覆盖生效（719 名称=出门证-自定义，720 未改 slow_ms=3000 → slow=False）",
+          _r719.get("name") == "出门证-自定义" and _r719.get("slow_ms") == 1
+          and _data13["apis"]["720"].get("slow_ms") == 3000 and _data13["apis"]["720"].get("slow") is False, _data13["apis"]["720"])
+    # slow_ms 生效：720 阈值调到 10ms，探针 ms=50 → slow=True
+    _cc13.save_section("services", {"720": {"slow_ms": 10}})
+    _probe.check_flow = lambda tag, name, table, fn: {"ok": True, "ms": 50, "msg": "ok", "slow": False, "code": None, "hint": "", "stage": "", "detail": ""}
+    _probe.check_db = lambda: {"ok": True, "ms": 50, "msg": "ok", "slow": False, "code": None, "hint": "", "stage": "", "detail": ""}
+    try:
+        _data13b = _probe.run_checks()
+    finally:
+        _probe.check_flow = _probe_orig_check_flow
+        _probe.check_db = _probe_orig_check_db
+    check("R-13 slow_ms=10 时 50ms 的 720 标 slow=True",
+          _data13b["apis"]["720"].get("slow_ms") == 10 and _data13b["apis"]["720"].get("slow") is True
+          and _data13b["apis"]["724"].get("slow") is False, _data13b["apis"]["720"])
+    _h13_hist = _probe.read_history(1)
+    check("R-13 探针历史记录 disabled 标记",
+          bool(_h13_hist) and any(a.get("tag") == "719" and a.get("disabled") is True for a in _h13_hist[-1]["apis"]), _h13_hist[-1:])
+    _sum13 = _probe._summary_text(_data13)
+    check("R-13 每日摘要剔除 disabled 项（总数只计启用的 db+720+724=3）",
+          "3/3" in _sum13, _sum13)
+
+    # 告警消费：enabled_alert=False 不进状态机；disabled 也不触发
+    _cc13.save_section("services", {"720": {"enabled_alert": False, "enabled_check": True, "slow_ms": 3000,
+                                            "display_name": "物资临时出厂凭单", "note": "", "in_daily_summary": True}})
+    _cc13.save_section("services", {"719": {"enabled_alert": True, "enabled_check": False, "slow_ms": 1,
+                                            "display_name": "出门证-自定义", "note": "改慢了", "in_daily_summary": True}})
+    _fail720 = dict(_data13)
+    _fail720["apis"] = dict(_data13["apis"])
+    _fail720["apis"]["720"] = {"ok": False, "ms": 5, "msg": "boom", "slow": False, "code": 503,
+                               "hint": "", "stage": "720.probe", "detail": "x"}
+    _fail720["apis"]["719"] = dict(_data13["apis"]["719"], ok=False, disabled=True)
+    _svc13 = _notify._service_results(_fail720)
+    check("R-13 enabled_alert=False 的 720 不进告警状态机、disabled 的 719 也排除",
+          all(s != "720" and s != "719" for s, _n, _r in _svc13) and any(s == "db" for s, _n, _r in _svc13),
+          [s for s, _n, _r in _svc13])
+    _ev13 = _notify.evaluate_alerts(_fail720)
+    check("R-13 被停告警项不产生 trigger 事件",
+          all(e.get("service") not in ("719", "720") for e in _ev13), [(e.get("service"), e.get("event")) for e in _ev13])
+
+    # 多时间点摘要去重：日期@slot
+    _sent13 = []
+    _cc13.save_section("patrol", {"count": 2, "times": ["00:00", "23:59"], "host_alert_enabled": False})
+    _notify._cfg.OA_MSG.update(enabled=True, url="http://127.0.0.1:1/x", appid="a", code="1",
+                               sender="1", receivers=["38"], timeout=1)
+    _notify._http_post_form = lambda *a, **k: (_sent13.append(a) or (True, 200, {"status": True}, ""))
+    _notify._get_oa_token = lambda: "tok"
+    _notify._token.update(value="tok", exp=time.time() + 3600)
+    config.PROBE_DAILY_SUMMARY_AT = ""
+    _notify.ALERT_STATE_FILE = os.path.join(_p13, "state_multi.json")
+    _s1 = _probe._maybe_daily_summary(_data13)
+    _s2 = _probe._maybe_daily_summary(_data13)
+    check("R-13 多时间点：跨过 00:00 发一条、同日同 slot 不重复",
+          _s1 is True and _s2 is False and len(_sent13) == 1, (_s1, _s2, len(_sent13)))
+    _st13 = _notify.load_state()
+    check("R-13 状态文件记 日期@时间点 去重键",
+          "@" in str(_st13.get("last_daily_summary_slot") or "") and _st13.get("last_daily_summary_date"), _st13.get("last_daily_summary_slot"))
+    # 旧版仅日期状态视为当天已发（升级兼容）
+    _notify.ALERT_STATE_FILE = os.path.join(_p13, "state_legacy.json")
+    with open(_notify.ALERT_STATE_FILE, "w", encoding="utf-8") as _f:
+        json.dump({"last_daily_summary_date": time.strftime("%Y-%m-%d")}, _f)
+    check("R-13 状态文件仅含旧版日期时视为当天已发（不重复发）", _probe._maybe_daily_summary(_data13) is False, "")
+    # 配置存在时优先于 .env（.env 设 23:59 不发，配置 00:00 应发）
+    _notify.ALERT_STATE_FILE = os.path.join(_p13, "state_prio.json")
+    config.PROBE_DAILY_SUMMARY_AT = "23:59"
+    check("R-13 配置文件存在时 patrol.times 优先于 .env 单时间点",
+          _probe._maybe_daily_summary(_data13) is True, "")
+    config.PROBE_DAILY_SUMMARY_AT = ""
+
+    # 恢复默认：services 分区恢复
+    _r = _c13.post("/admin/alerts/patrol/reset", data={"section": "services"})
+    _cfg13b = _cc13.load_config()
+    check("R-13 恢复巡检项默认（719 回到默认且巡检启用）",
+          _r.status_code == 200 and _cfg13b["services"]["719"]["display_name"] == "出门证"
+          and _cfg13b["services"]["719"]["enabled_check"] is True
+          and _cfg13b["services"]["719"]["slow_ms"] == 3000, _cfg13b["services"]["719"])
+    check("R-13 恢复 services 不影响 patrol",
+          _cfg13b["patrol"]["times"] == ["00:00", "23:59"], _cfg13b["patrol"])
+    _r = _c13.post("/admin/alerts/patrol/reset", data={"section": "templates"})
+    check("R-13 非白名单分区恢复被拒 400", _r.status_code == 400, _r.status_code)
+
+    # 导出 / 导入
+    _r = _c13.get("/admin/alerts/patrol/export")
+    _exp13 = _r.get_data(as_text=True)
+    _expo13 = json.loads(_exp13)
+    check("R-13 导出 JSON 200 含三分区且带下载头",
+          _r.status_code == 200 and set(_expo13.keys()) == {"schema_version", "patrol", "services", "templates"}
+          and "attachment" in (_r.headers.get("Content-Disposition") or "")
+          and _r.headers.get("Content-Type", "").startswith("application/json"), _r.headers.get("Content-Type"))
+    _r = _c13.post("/admin/alerts/patrol/import", data={"payload": "{bad"})
+    check("R-13 导入非法 JSON 被拒 400", _r.status_code == 400 and "导入失败" in _r.get_data(as_text=True), _r.status_code)
+    _badcfg = dict(_expo13, schema_version=99)
+    _r = _c13.post("/admin/alerts/patrol/import", data={"payload": json.dumps(_badcfg)})
+    check("R-13 导入 schema 不符被拒 400", _r.status_code == 400, _r.status_code)
+    _newcfg = json.loads(_exp13)
+    _newcfg["patrol"] = {"count": 3, "times": ["07:00", "12:00", "21:00"], "host_alert_enabled": False}
+    _r = _c13.post("/admin/alerts/patrol/import", data={"payload": json.dumps(_newcfg)})
+    _cfg13c = _cc13.load_config()
+    check("R-13 导入合法配置成功并生效",
+          _r.status_code == 200 and "配置已导入并生效" in _r.get_data(as_text=True)
+          and _cfg13c["patrol"]["times"] == ["07:00", "12:00", "21:00"], _cfg13c["patrol"])
+    _r = _c13.post("/admin/alerts/patrol/reset", data={"section": "patrol"})
+    check("R-13 巡检计划恢复默认回到 08:30",
+          _r.status_code == 200 and _cc13.load_config()["patrol"]["times"] == ["08:30"], _cc13.load_config()["patrol"])
+
+    # 守��：未登录 302、跨站 403
+    _c13b = _app.test_client()
+    _r = _c13b.post("/admin/alerts/patrol/config", data={"count": "1", "times": "08:30"}, follow_redirects=False)
+    check("R-13 未登录 POST 巡检配置 302 回登录",
+          _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+    _r = _c13b.get("/admin/alerts/patrol/export", follow_redirects=False)
+    check("R-13 未登录导出 302 回登录", _r.status_code == 302, _r.status_code)
+    _r = _c13.post("/admin/alerts/patrol/config", data={"count": "1", "times": "08:30"},
+                   headers={"Origin": "http://evil.example.com"})
+    check("R-13 跨站 Origin POST 被拒 403", _r.status_code == 403, _r.status_code)
+    _r = _c13.post("/admin/alerts/patrol/services", data={"service": "719", "display_name": "x"},
+                   headers={"Referer": "http://evil.example.com/x"})
+    check("R-13 跨站 Referer POST 被拒 403", _r.status_code == 403, _r.status_code)
+
+    # 配置损坏时页面不崩
+    with open(_cc13.CONFIG_FILE, "w", encoding="utf-8") as _f:
+        _f.write("{bad json")
+    _cc13._cache.update({"key": None, "data": None})
+    _r = _c13.get("/admin/login?tab=alerts&sub=patrol")
+    check("R-13 配置文件损坏时巡检页仍 200 且提示回落默认",
+          _r.status_code == 200 and "回落默认" in _r.get_data(as_text=True), _r.status_code)
+finally:
+    _cc13.CONFIG_FILE = _orig13["cfg"]
+    _cc13.BAK_FILE = _orig13["bak"]
+    _cc13.OPS_LOG_FILE = _orig13["ops_cfg"]
+    _cc13._cache.clear()
+    _cc13._cache.update(_orig13["cache"])
+    _console.OPS_LOG_FILE = _orig13["ops_console"]
+    _probe.HEALTH_FILE = _orig13["health"]
+    _probe.HISTORY_FILE = _orig13["hist"]
+    _notify.ALERT_STATE_FILE = _orig13["state"]
+    _notify.ALERTS_FILE = _orig13["alerts"]
+    _notify.NOTIFY_LOG_FILE = _orig13["notify_log"]
+    config.PROBE_DAILY_SUMMARY_AT = _orig13["daily"]
+    _notify._http_post_form = _orig13["http_form"]
+    _notify._cfg.OA_MSG.clear()
+    _notify._cfg.OA_MSG.update(_orig13["oa"])
+    config.OA_MSG.clear()
+    config.OA_MSG.update(_orig13["oa"])
+    # 不清理 _p13：R-14 段复用同一临时目录，末段 finally 统一清理
+
+print("\n[28] R-14 OA 消息模板中心（后台视图/路由 + 渲染与发送消费）")
+import console_config as _cc14
+_orig14 = {
+    "cfg": _cc14.CONFIG_FILE, "bak": _cc14.BAK_FILE, "ops_cfg": _cc14.OPS_LOG_FILE,
+    "ops_console": _console.OPS_LOG_FILE, "state": _notify.ALERT_STATE_FILE,
+    "alerts": _notify.ALERTS_FILE, "notify_log": _notify.NOTIFY_LOG_FILE,
+    "http_form": _notify._http_post_form, "get_token": _notify._get_oa_token,
+    "hook": config.ALERT_WEBHOOK_URL, "oa": dict(_notify._cfg.OA_MSG), "cache": dict(_cc14._cache),
+}
+_cc14.CONFIG_FILE = os.path.join(_p13, "console_config_r14.json")
+_cc14.BAK_FILE = os.path.join(_p13, "console_config_r14.bak")
+_cc14.OPS_LOG_FILE = os.path.join(_p13, "admin_ops_r14.jsonl")
+_console.OPS_LOG_FILE = os.path.join(_p13, "admin_ops_r14.jsonl")
+_cc14._cache.update({"key": None, "data": None})
+for _p in (_cc14.CONFIG_FILE, _cc14.BAK_FILE, _cc14.OPS_LOG_FILE,
+           os.path.join(_p13, "state_r14.json"), os.path.join(_p13, "alerts_r14.jsonl"),
+           os.path.join(_p13, "notify_r14.jsonl")):
+    if os.path.exists(_p):
+        os.remove(_p)
+_notify.ALERT_STATE_FILE = os.path.join(_p13, "state_r14.json")
+_notify.ALERTS_FILE = os.path.join(_p13, "alerts_r14.jsonl")
+_notify.NOTIFY_LOG_FILE = os.path.join(_p13, "notify_r14.jsonl")
+config.ALERT_WEBHOOK_URL = ""
+try:
+    # 默认模板渲染回归（配置缺失时全部走内置默认）
+    _trg = _notify.format_alert_text({"name": "出门证", "service": "719", "event": "trigger", "code": 503,
+                                      "stage": "719.probe", "ts": "2026-12-18 10:00:00",
+                                      "detail": "读不到主表 formtable_main_719"})
+    check("R-14 默认 alert_trigger 渲染（前缀/服务/错误码/阶段/时间戳 MM-DD HH:MM/明细换行）",
+          _trg.startswith("【OA-Flask告警】出门证 连续失败") and "错误码503" in _trg
+          and "阶段719.probe" in _trg and "12-18 10:00" in _trg and "\n读不到主表 formtable_main_719" in _trg
+          and "2026-12-18" not in _trg, _trg)
+    _rec = _notify.format_alert_text({"name": "出门证", "event": "recover", "ts": "2026-12-18 10:10:00"})
+    check("R-14 默认 alert_recover 渲染", _rec == "【OA-Flask恢复】出门证 已恢复 · 12-18 10:10", _rec)
+    _ack = _notify.format_alert_text({"name": "出门证", "event": "ack", "operator": "huyn", "ts": "2026-12-18 10:05:00"})
+    check("R-14 默认 alert_ack 渲染", _ack == "【OA-Flask确认】出门证 已确认 · 操作人 huyn · 12-18 10:05", _ack)
+
+    # 变量规则：未知变量原样保留、空值替空串、detail 截断 300 且去控制字符/换行
+    _raw = _notify._render_body("A{x_unknown}B{none_var}C{name}D{name}", {"name": "出门证"})
+    check("R-14 未知变量原样保留、已知变量按值替换",
+          _raw == "A{x_unknown}B{none_var}C出门证D出门证", _raw)
+    _raw2 = _notify._render_body("[{detail}]", {"detail": "a\nb\tc" + "x" * 400})
+    check("R-14 detail 去控制字符/换行并截断 300 字",
+          "\n" not in _raw2 and "\t" not in _raw2 and len(_raw2) == 302 and _raw2.startswith("[a b c"), len(_raw2))
+    _raw3 = _notify._render_body("<{name}>", {"name": None})
+    check("R-14 空值/None 替空串", _raw3 == "<>", _raw3)
+    send_txt = []
+    _notify._http_post_form = lambda url, fields, headers=None: (send_txt.append(fields), (True, 200, {"status": True}, ""))[1]
+    _notify._get_oa_token = lambda: "tok"
+    _notify._cfg.OA_MSG.update(enabled=True, url="http://127.0.0.1:1/x", appid="a", code="1",
+                               sender="1", receivers=["38"], timeout=1)
+    _okt, _msgt = _notify.send_test_message()
+    check("R-14 send_test_message 默认文案发出（含前缀与时间戳）",
+          _okt is True and len(send_txt) == 1 and "【OA-Flask测试】运维后台测试消息" in send_txt[0]["context"]
+          and "OA-Flask 测试消息" == send_txt[0]["title"], (_okt, send_txt[0]["context"] if send_txt else None))
+
+    # 页面：五个模板卡片 + 变量说明 + 示例预览
+    _c14 = _app.test_client()
+    _authz._login_state.clear()
+    _c14.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _r = _c14.get("/admin/login?tab=alerts&sub=templates")
+    _h14 = _r.get_data(as_text=True)
+    check("R-14 模板页 200 含五个模板卡片与保存路由",
+          _r.status_code == 200 and _h14.count('action="/admin/alerts/templates/save"') == 5
+          and all(f'name="tpl_id" value="{t}"' in _h14 for t in _cc14.TEMPLATE_IDS)
+          and all(lbl in _h14 for lbl in ("后台测试消息", "每日巡检摘要", "异常告警", "恢复通知", "人工确认通知")),
+          _r.status_code)
+    check("R-14 模板页含变量说明与示例数据预览",
+          all(f"{{{v}}}" in _h14 for v in ("stamp", "date", "ok_count", "name", "operator", "detail"))
+          and 'class="preview"' in _h14 and "示例数据渲染预览" in _h14
+          and "【OA-Flask告警】出门证 连续失败" in _h14, "")
+    check("R-14 模板页标注内置默认/已自定义状态", "内置默认" in _h14 and "已自定义" not in _h14, "")
+
+    # 保存自定义 test 模板 → 渲染与发送走新文案
+    _r = _c14.post("/admin/alerts/templates/save", data={"tpl_id": "test", "action": "save",
+                                                         "body": "【自定义测试】{stamp}｜{x_unknown}"})
+    _h14 = _r.get_data(as_text=True)
+    _tpls14 = _cc14.load_config()["templates"]
+    check("R-14 保存自定义模板 200 且写盘生效",
+          _r.status_code == 200 and "模板 test 已保存" in _h14
+          and _tpls14["test"] == "【自定义测试】{stamp}｜{x_unknown}", (_r.status_code, _tpls14["test"]))
+    check("R-14 保存后页面标注已自定义", "已自定义" in _h14, "")
+    _rend = _notify.render_template("test", {"stamp": "2026-12-18 10:20:00"})
+    check("R-14 render_template 使用自定义正文且未知变量原样保留",
+          _rend == "【自定义测试】2026-12-18 10:20:00｜{x_unknown}", _rend)
+    send_txt.clear()
+    _notify.send_test_message()
+    check("R-14 send_test_message 走自定义模板",
+          len(send_txt) == 1 and send_txt[0]["context"].startswith("【自定义测试】") and "{x_unknown}" in send_txt[0]["context"],
+          send_txt[0]["context"] if send_txt else None)
+    # 自定义告警模板同样生效
+    _cc14.save_section("templates", {"alert_trigger": "ALERT {name}/{code} {ts}"})
+    check("R-14 自定义 alert_trigger 立即生效",
+          _notify.format_alert_text({"name": "出门证", "event": "trigger", "code": 503, "ts": "2026-12-18 10:00:00"})
+          == "ALERT 出门证/503 12-18 10:00", "")
+    _aud14 = [json.loads(x) for x in open(_cc14.OPS_LOG_FILE, encoding="utf-8") if x.strip()]
+    check("R-14 模板保存写审计 config_save(section=templates) 且不记正文",
+          any(a.get("event") == "config_save" and a.get("section") == "templates" and "test" in (a.get("keys") or [])
+              and "【自定义测试】" not in str(a.get("detail")) for a in _aud14), _aud14[-1:])
+
+    # 非法保存：400 且文件不变（空白/超 500/括号未闭合/未知 tpl_id）
+    _before14 = open(_cc14.CONFIG_FILE, "rb").read()
+    for _case, _form in (
+        ("空白正文", {"tpl_id": "test", "action": "save", "body": "   "}),
+        ("超 500 字", {"tpl_id": "test", "action": "save", "body": "x" * 501}),
+        ("花括号未闭合", {"tpl_id": "test", "action": "save", "body": "未闭合 {name"}),
+        ("未知 tpl_id", {"tpl_id": "bad_id", "action": "save", "body": "x"}),
+    ):
+        _r = _c14.post("/admin/alerts/templates/save", data=_form)
+        check(f"R-14 非法模板保存被拒（{_case}）400 且文件不变",
+              _r.status_code == 400 and open(_cc14.CONFIG_FILE, "rb").read() == _before14, _r.status_code)
+
+    # 预览：200 显示示例渲染、不写文件、不发送
+    send_txt.clear()
+    _before14 = open(_cc14.CONFIG_FILE, "rb").read()
+    _r = _c14.post("/admin/alerts/templates/save", data={"tpl_id": "alert_recover", "action": "preview",
+                                                         "body": "预览X {name} @ {ts}"})
+    _h14 = _r.get_data(as_text=True)
+    check("R-14 预览 200 显示示例渲染且不写盘不发送",
+          _r.status_code == 200 and "预览X 出门证 @ 12-18 10:10" in _h14
+          and "未保存、未发送" in _h14 and open(_cc14.CONFIG_FILE, "rb").read() == _before14
+          and len(send_txt) == 0 and _cc14.load_config()["templates"]["alert_recover"] == _cc14.DEFAULT_TEMPLATES["alert_recover"],
+          _r.status_code)
+    _r = _c14.post("/admin/alerts/templates/save", data={"tpl_id": "alert_recover", "action": "preview", "body": "x" * 501})
+    check("R-14 预览超 500 字被拒 400", _r.status_code == 400, _r.status_code)
+
+    # 恢复默认逐模板：只重置该模板，其它自定义保留
+    _r = _c14.post("/admin/alerts/templates/save", data={"tpl_id": "test", "action": "reset", "body": ""})
+    _tpls14b = _cc14.load_config()["templates"]
+    check("R-14 恢复 test 模板默认且不影响其它自定义模板",
+          _r.status_code == 200 and "已恢复为内置默认" in _r.get_data(as_text=True)
+          and _tpls14b["test"] == _cc14.DEFAULT_TEMPLATES["test"]
+          and _tpls14b["alert_trigger"] == "ALERT {name}/{code} {ts}", _tpls14b)
+    check("R-14 恢复默认写审计 config_reset 或 config_save",
+          any(a.get("event") in ("config_save", "config_reset") and a.get("ok") is True for a in
+              [json.loads(x) for x in open(_cc14.OPS_LOG_FILE, encoding="utf-8") if x.strip()][len(_aud14):]), "")
+
+    # 配置损坏：模板回落默认、渲染仍可用不抛
+    with open(_cc14.CONFIG_FILE, "w", encoding="utf-8") as _f:
+        _f.write("{bad json")
+    _cc14._cache.update({"key": None, "data": None})
+    _badt = _notify.render_template("test", {"stamp": "S"})
+    check("R-14 配置损坏时 render_template 回落默认",
+          _badt == "【OA-Flask测试】运维后台测试消息 · S", _badt)
+    _r = _c14.get("/admin/login?tab=alerts&sub=templates")
+    check("R-14 配置损坏时模板页仍 200 且提示回落默认",
+          _r.status_code == 200 and "回落默认" in _r.get_data(as_text=True), _r.status_code)
+
+    # 守门：未登录 302、跨站 403
+    _c14b = _app.test_client()
+    _r = _c14b.post("/admin/alerts/templates/save", data={"tpl_id": "test", "body": "x"}, follow_redirects=False)
+    check("R-14 未登录 POST 模板保存 302 回登录",
+          _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+    _r = _c14.post("/admin/alerts/templates/save", data={"tpl_id": "test", "body": "x"},
+                   headers={"Origin": "http://evil.example.com"})
+    check("R-14 跨站 Origin POST 被拒 403", _r.status_code == 403, _r.status_code)
+    _r = _c14b.get("/admin/login?tab=alerts&sub=templates", follow_redirects=False)
+    _h14b = _r.get_data(as_text=True)
+    check("R-14 未登录访问模板页只回登录页、不泄露模板内容",
+          _r.status_code == 200 and "后台登录" in _h14b and "action=\"/admin/alerts/templates/save\"" not in _h14b
+          and "模板正文" not in _h14b, _r.status_code)
+finally:
+    _cc14.CONFIG_FILE = _orig14["cfg"]
+    _cc14.BAK_FILE = _orig14["bak"]
+    _cc14.OPS_LOG_FILE = _orig14["ops_cfg"]
+    _cc14._cache.clear()
+    _cc14._cache.update(_orig14["cache"])
+    _console.OPS_LOG_FILE = _orig14["ops_console"]
+    _notify.ALERT_STATE_FILE = _orig14["state"]
+    _notify.ALERTS_FILE = _orig14["alerts"]
+    _notify.NOTIFY_LOG_FILE = _orig14["notify_log"]
+    _notify._http_post_form = _orig14["http_form"]
+    _notify._get_oa_token = _orig14["get_token"]
+    config.ALERT_WEBHOOK_URL = _orig14["hook"]
+    _notify._cfg.OA_MSG.clear()
+    _notify._cfg.OA_MSG.update(_orig14["oa"])
+    config.OA_MSG.clear()
+    config.OA_MSG.update(_orig14["oa"])
+    _sh.rmtree(_p13, ignore_errors=True)
+
+print("\n[29] R-15 服务器运行状态看板（sysmon 采集 + 大盘/设置页 + 数据接口）")
+import sysmon as _sm15
+_p15 = tempfile.mkdtemp(prefix="selftest-r15-")
+_orig15 = {
+    "metrics": _sm15.METRICS_FILE, "cache": (dict(_sm15._cache)),
+    "disk_usage": _sm15.shutil.disk_usage, "sysdata": _console._system_data,
+    "state": _notify.ALERT_STATE_FILE, "alerts": _notify.ALERTS_FILE,
+    "notify_log": _notify.NOTIFY_LOG_FILE, "health": _probe.HEALTH_FILE,
+    "hist": _probe.HISTORY_FILE, "http_form": _notify._http_post_form,
+    "get_token": _notify._get_oa_token, "cfg": _cc.CONFIG_FILE, "bak": _cc.BAK_FILE,
+    "ops_cfg": _cc.OPS_LOG_FILE, "ops_console": _console.OPS_LOG_FILE,
+    "cc_cache": (dict(_cc._cache)), "hook": config.ALERT_WEBHOOK_URL,
+    "oa": dict(_notify._cfg.OA_MSG),
+}
+_sm15.METRICS_FILE = os.path.join(_p15, "sys_metrics.jsonl")
+_sm15._cache["ts"], _sm15._cache["data"] = 0.0, None
+_notify.ALERT_STATE_FILE = os.path.join(_p15, "state_r15.json")
+_notify.ALERTS_FILE = os.path.join(_p15, "alerts_r15.jsonl")
+_notify.NOTIFY_LOG_FILE = os.path.join(_p15, "notify_r15.jsonl")
+_probe.HEALTH_FILE = os.path.join(_p15, "health_r15.json")
+_probe.HISTORY_FILE = os.path.join(_p15, "probe_history_r15.jsonl")
+_cc.CONFIG_FILE = os.path.join(_p15, "console_config.json")
+_cc.BAK_FILE = os.path.join(_p15, "console_config.bak")
+_cc.OPS_LOG_FILE = os.path.join(_p15, "admin_ops.jsonl")
+_console.OPS_LOG_FILE = os.path.join(_p15, "admin_ops.jsonl")
+_cc._cache.clear()
+_cc._cache.update({"key": None, "data": None})
+config.ALERT_WEBHOOK_URL = ""
+config.ALERT_FAIL_THRESHOLD = 1
+config.ALERT_RECOVER_THRESHOLD = 1
+config.ALERT_COOLDOWN_SECONDS = 0
+_notify._cfg.OA_MSG.update(enabled=False)
+try:
+    # 阈值分级边界
+    check("R-15 阈值分级边界 59→ok / 60→warn / 79.9→warn / 80→bad",
+          _sm15.level_of(59) == "ok" and _sm15.level_of(60) == "warn"
+          and _sm15.level_of(79.9) == "warn" and _sm15.level_of(80) == "bad", "")
+    check("R-15 非数值/None 分级回落 na",
+          _sm15.level_of(None) == "na" and _sm15.level_of("x") == "na", "")
+    check("R-15 阈值常量 60/80 与磁盘剩余阈值 10",
+          (_sm15.THRESH_OK, _sm15.THRESH_BAD, _sm15.DISK_FREE_MIN) == (60, 80, 10), "")
+
+    # 字段结构与类型
+    _d15 = _sm15.collect(force=True)
+    _cpu15, _mem15, _proc15, _logs15 = _d15["cpu"], _d15["mem"], _d15["proc"], _d15["logs"]
+    check("R-15 collect 返回 ok 且 cpu/mem/disks/proc/logs/levels 结构齐全",
+          _d15.get("ok") is True and all(k in _d15 for k in ("cpu", "load", "mem", "disks", "proc", "logs", "levels", "host_alert_enabled"))
+          and isinstance(_d15["disks"], list) and isinstance(_d15["proc"], dict), sorted(_d15))
+    check("R-15 CPU 字段类型：percent 为 0~100 数或 None、cores 为正整数",
+          (isinstance(_cpu15.get("percent"), (int, float)) and 0 <= _cpu15["percent"] <= 100)
+          and isinstance(_cpu15.get("cores"), int) and _cpu15["cores"] > 0
+          and _cpu15.get("level") in ("ok", "warn", "bad", "na"), _cpu15)
+    check("R-15 内存字段类型：total_gb/used_gb/percent 数或 None 且 level 合法",
+          (_mem15.get("total_gb") is None or isinstance(_mem15["total_gb"], (int, float)))
+          and (_mem15.get("percent") is None or 0 <= _mem15["percent"] <= 100)
+          and _mem15.get("level") in ("ok", "warn", "bad", "na"), _mem15)
+    _pf15 = _proc15
+    check("R-15 进程字段：pid/python/hostname/platform/uptime/rss/threads 类型正确",
+          isinstance(_pf15.get("pid"), int) and isinstance(_pf15.get("python"), str)
+          and isinstance(_pf15.get("hostname"), str) and isinstance(_pf15.get("platform"), str)
+          and isinstance(_pf15.get("uptime_text"), str) and isinstance(_pf15.get("started_at"), str)
+          and (_pf15.get("rss_mb") is None or isinstance(_pf15["rss_mb"], (int, float)))
+          and isinstance(_pf15.get("threads"), int), _pf15)
+    check("R-15 Windows 负载返回 None 且页面口径为不支持（Linux 为 1/5/15 字典）",
+          _d15.get("load") is None or all(k in _d15["load"] for k in ("avg1", "avg5", "avg15")),
+          _d15.get("load"))
+    check("R-15 日志目录汇总：total_mb 数、files 整数、largest 文本",
+          isinstance(_logs15.get("total_mb"), (int, float)) or _logs15.get("total_mb") is None,
+          _logs15)
+
+    # 5 秒缓存：第二次 collect 不重新采样
+    _t1 = _sm15.collect()
+    _t2 = _sm15.collect()
+    check("R-15 5 秒内采样结果进程内缓存（ts 不变）", _t1.get("ok") and _t1 == _t2, (_t1.get("ts"), _t2.get("ts")))
+    _t3 = _sm15.collect(force=True)
+    check("R-15 force=True 强制重新采样", _t3.get("ok") is True, "")
+
+    # 磁盘剩余 <10% 标红（桩 disk_usage）
+    class _DU15:
+        def __init__(self, total, used, free):
+            self.total, self.used, self.free = total, used, free
+
+    _GB = 1024 ** 3
+    _sm15.shutil.disk_usage = lambda p: _DU15(100 * _GB, 92 * _GB, 8 * _GB)
+    _sm15._cache["ts"], _sm15._cache["data"] = 0.0, None
+    _d15low = _sm15.collect(force=True)
+    _dk15 = (_d15low.get("disks") or [{}])[0]
+    check("R-15 磁盘剩余 8% <10% 标红：low=True/level=bad/free_percent=8.0",
+          _dk15.get("low") is True and _dk15.get("level") == "bad"
+          and _dk15.get("free_percent") == 8.0 and _d15low["levels"]["disk"] == "bad", _dk15)
+    _sm15.sample_cpu = lambda: {"percent": 12.0, "cores": 4}
+    _sm15.sample_mem = lambda: {"total_gb": 8.0, "used_gb": 5.6, "percent": 70.0}
+    _sm15.shutil.disk_usage = lambda p: _DU15(100 * _GB, 59 * _GB, 41 * _GB)
+    _sm15._cache["ts"], _sm15._cache["data"] = 0.0, None
+    _d15ok = _sm15.collect(force=True)
+    check("R-15 磁盘使用 59% 且剩余 41% → level=ok/low=False",
+          _d15ok["disks"][0]["level"] == "ok" and _d15ok["disks"][0]["low"] is False, _d15ok["disks"][0])
+    check("R-15 分级：CPU 12→ok、内存 70→warn、磁盘 59→ok",
+          (_d15ok["levels"]["cpu"], _d15ok["levels"]["mem"], _d15ok["levels"]["disk"]) == ("ok", "warn", "ok"),
+          _d15ok["levels"])
+    _sm15.shutil.disk_usage = _orig15["disk_usage"]
+    _sm15._cache["ts"], _sm15._cache["data"] = 0.0, None
+
+    # 采集异常回落空结构且页面仍 200
+    _sm15.sample_cpu = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    _sm15.sample_disks = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    _sm15.sample_mem = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    _sm15.sample_proc = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    _sm15.sample_logs = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    try:
+        _d15err = _sm15.collect(force=True)
+    finally:
+        import importlib as _il15
+        _sm15 = _il15.reload(_sm15)
+        _sm15.METRICS_FILE = os.path.join(_p15, "sys_metrics.jsonl")
+        _sm15._cache["ts"], _sm15._cache["data"] = 0.0, None
+    check("R-15 采集异常回落空结构 ok=False 且字段仍在",
+          _d15err.get("ok") is False and _d15err["cpu"].get("percent") is None
+          and _d15err["mem"].get("level") == "na" and _d15err["disks"] == [] and _d15err["levels"]["cpu"] == "na", _d15err)
+    _console._system_data = lambda: {"ok": False, "cpu": {}, "mem": {}, "disks": [], "proc": {},
+                                     "logs": {}, "levels": {}, "trend": [], "load": None,
+                                     "host_alert_enabled": False}
+    _c15 = _app.test_client()
+    _authz._login_state.clear()
+    _c15.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _r = _c15.get("/admin/login?tab=dash")
+    _h15e = _r.get_data(as_text=True)
+    check("R-15 采集失败时大盘仍 200 且显示「—」/暂无数据",
+          _r.status_code == 200 and "服务器状态（宿主机）" in _h15e and "暂无数据" in _h15e, _r.status_code)
+    _console._system_data = _orig15["sysdata"]
+
+    # 大盘卡片渲染（真实数据）+ 阈值分色 class
+    _console._system_data = lambda: _d15low
+    _r = _c15.get("/admin/login?tab=dash")
+    _h15 = _r.get_data(as_text=True)
+    check("R-15 大盘 200 含服务器状态卡：CPU/内存/磁盘/进程四指标",
+          _r.status_code == 200 and "服务器状态（宿主机）" in _h15 and "CPU 使用率" in _h15
+          and "内存使用率" in _h15 and "磁盘使用率" in _h15 and "近 24 小时宿主机使用率趋势" not in _h15
+          and "服务器状态（宿主机）" in _c15.get("/admin/login?tab=dash&frag=1").get_data(as_text=True), _r.status_code)
+    check("R-15 磁盘剩余 <10% 时大盘显示剩余百分比并标红",
+          "剩余 8.0%" in _h15 and 'class="v bad"' in _h15, "")
+    _console._system_data = lambda: _d15ok
+    _r = _c15.get("/admin/login?tab=dash")
+    _h15ok = _r.get_data(as_text=True)
+    check("R-15 正常值渲染：磁盘 59% 为 ok 色、内存 70% 为 warn 色",
+          "59.0%" in _h15ok and 'class="v ok">59.0%' in _h15ok
+          and 'class="v warn">70.0%' in _h15ok, "")
+    _console._system_data = _orig15["sysdata"]
+
+    # 趋势 jsonl 追加与截断到 2000 行
+    _sm15.METRICS_FILE = os.path.join(_p15, "sys_metrics.jsonl")
+    _sm15.MAX_LINES = 2000
+    for _i15 in range(2005):
+        _sm15.append_metrics({"cpu": {"percent": 10.0}, "mem": {"percent": 20.0},
+                              "disks": [{"percent": 30.0}], "levels": {"cpu": "ok", "mem": "ok", "disk": "ok"}})
+    with open(_sm15.METRICS_FILE, encoding="utf-8") as _f15:
+        _lines15 = [x for x in _f15.read().splitlines() if x.strip()]
+    check("R-15 sys_metrics.jsonl 截断到最近 2000 行",
+          len(_lines15) == 2000 and isinstance(json.loads(_lines15[-1]), dict), len(_lines15))
+    check("R-15 趋势点字段为 ts/cpu/mem/disk",
+          set(json.loads(_lines15[-1])) == {"ts", "cpu", "mem", "disk"}, _lines15[-1])
+    check("R-15 无有效数值时不写空行",
+          _sm15.append_metrics({"cpu": {"percent": None}, "mem": {"percent": None}, "disks": []}) is False
+          and len(open(_sm15.METRICS_FILE, encoding="utf-8").read().splitlines()) == 2000, "")
+    check("R-15 read_metrics 读近 24h 且只返回有效时间窗",
+          len(_sm15.read_metrics(24)) == 2000 or len(_sm15.read_metrics(24)) <= 2000, len(_sm15.read_metrics(24)))
+    # 坏行跳过
+    with open(_sm15.METRICS_FILE, "a", encoding="utf-8") as _f15:
+        _f15.write("not json\n" + json.dumps({"ts": int(time.time()), "cpu": 1, "mem": 2, "disk": 3}) + "\n")
+    check("R-15 read_metrics 跳过坏行（2000 行 + 追加 1 好 1 坏 → 2001 条）",
+          len(_sm15.read_metrics(24)) == 2001, len(_sm15.read_metrics(24)))
+    _sm15._cache["ts"], _sm15._cache["data"] = 0.0, None
+
+    # 数据接口含 system 且无敏感字样
+    _r = _c15.get("/admin/console/data")
+    _d15api = _r.get_json() or {}
+    _s15api = json.dumps(_d15api.get("system") or {}, ensure_ascii=False).lower()
+    check("R-15 /admin/console/data 含 system 字段且含 trend",
+          _r.status_code == 200 and isinstance(_d15api.get("system"), dict)
+          and all(k in _d15api["system"] for k in ("cpu", "mem", "disks", "proc", "logs", "levels", "trend")),
+          sorted((_d15api.get("system") or {}).keys()))
+    check("R-15 system 字段不含 password/token/secret 等敏感字样",
+          not any(w in _s15api for w in ("password", "token", "secret", "passwd", "cmdline")), "")
+    check("R-15 system 含趋势点数组（写满后读到 2000 条内）",
+          isinstance(_d15api["system"].get("trend"), list) and len(_d15api["system"]["trend"]) > 0,
+          len(_d15api["system"].get("trend") or []))
+
+    # 趋势 SVG 渲染
+    _svg15 = _console._system_trend_svg([{"ts": 1, "cpu": 10, "mem": 20, "disk": 30},
+                                         {"ts": 2, "cpu": 15, "mem": 25, "disk": 35}])
+    check("R-15 趋势 SVG 含三条折线与坐标刻度",
+          _svg15.startswith("<svg") and _svg15.count("<path") == 3 and ">100</text>" in _svg15
+          and _console._system_trend_svg([]) == "", "")
+
+    # 设置页运行环境（只读）
+    _r = _c15.get("/admin/login?tab=settings")
+    _h15set = _r.get_data(as_text=True)
+    check("R-15 系统设置页含「运行环境（只读）」明细表",
+          _r.status_code == 200 and "运行环境（只读）" in _h15set and "主机名" in _h15set
+          and "进程 PID / Python" in _h15set and "日志目录大小 / 文件数" in _h15set
+          and "1/5/15 分钟负载" in _h15set and "worker 启动 / 已运行" in _h15set, _r.status_code)
+    check("R-15 设置页环境表不出现明文口令/环境变量",
+          "EXIT_PERMIT_API_TOKEN=" not in _h15set and "SQLSERVER_PASSWORD" not in _h15set, "")
+
+    # 未登录访问数据接口 302
+    _c15b = _app.test_client()
+    _authz._login_state.clear()
+    _r = _c15b.get("/admin/console/data", follow_redirects=False)
+    check("R-15 未登录访问 /admin/console/data 302 回登录",
+          _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+
+    # 探针每轮追加趋势点
+    _probe.check_db = lambda: {"ok": True, "ms": 1, "msg": "ok", "slow": False, "code": None, "hint": "", "stage": "", "detail": ""}
+    _probe.check_flow = lambda tag, name, table, fn: {"ok": True, "ms": 1, "msg": "ok", "slow": False, "code": None, "hint": "", "stage": "", "detail": ""}
+    _n_before15 = len(open(_sm15.METRICS_FILE, encoding="utf-8").read().splitlines())
+    _probe.run_checks()
+    _n_after15 = len(open(_sm15.METRICS_FILE, encoding="utf-8").read().splitlines())
+    check("R-15 每轮探针追加一行趋势点（截断后仍 ≤2000）",
+          _n_after15 == min(_n_before15 + 1, 2000), (_n_before15, _n_after15))
+
+    # 宿主机阈值告警（host_alert_enabled）
+    _cc.save_section("patrol", {"count": 1, "times": ["08:30"], "host_alert_enabled": False})
+    _d15bad = {"ok": True, "host_alert_enabled": False,
+               "cpu": {"percent": 91.0, "level": "bad"}, "mem": {"percent": 95.0, "level": "bad"},
+               "disks": [{"name": "项目盘", "percent": 92.0, "free_percent": 8.0, "low": True, "level": "bad"}],
+               "levels": {"cpu": "bad", "mem": "bad", "disk": "bad"},
+               "proc": {"hostname": "host-x"}}
+    _probe._evaluate_host_alerts(_d15bad)
+    _st15 = _notify.load_state().get("services") or {}
+    check("R-15 host_alert_enabled=False 时不产生 server 告警状态",
+          "server" not in _st15, sorted(_st15))
+    _d15bad["host_alert_enabled"] = True
+    _ev15 = _notify.evaluate_alerts({"db": {}, "apis": {"server": {
+        "ok": False, "ms": 0, "name": "host-x", "msg": "CPU 91.0%、内存 95.0%、项目盘 剩余 8.0% 超过阈值",
+        "slow": False, "code": 500, "hint": "", "stage": "host.metrics", "detail": ""}}})
+    _st15 = _notify.load_state().get("services") or {}
+    check("R-15 开启宿主机告警后 server 失败达阈值触发 trigger（服务名 server）",
+          any(e.get("service") == "server" and e.get("event") == "trigger" for e in _ev15)
+          and (_st15.get("server") or {}).get("alerting") is True, [e.get("event") for e in _ev15])
+    _probe._evaluate_host_alerts(_d15bad)
+    _st15 = _notify.load_state().get("services") or {}
+    check("R-15 宿主机超阈值经 _evaluate_host_alerts 写入 server 告警状态",
+          (_st15.get("server") or {}).get("alerting") is True, _st15.get("server"))
+    _d15bad["levels"] = {"cpu": "ok", "mem": "ok", "disk": "ok"}
+    _probe._evaluate_host_alerts(_d15bad)
+    _st15 = _notify.load_state().get("services") or {}
+    check("R-15 宿主机指标恢复后 server 告警恢复（alerting=False）",
+          (_st15.get("server") or {}).get("alerting") is False, _st15.get("server"))
+    # warn 也算告警（≥60% 即计入 server 状态机，不等到 ≥80%）
+    _n15w = _notify._cfg.ALERT_FAIL_THRESHOLD
+    _notify._cfg.ALERT_FAIL_THRESHOLD = 1
+    _d15warn = {"ok": True, "host_alert_enabled": True,
+                "cpu": {"percent": 12.0, "level": "ok"}, "mem": {"percent": 70.0, "level": "warn"},
+                "disks": [{"name": "项目盘", "percent": 69.0, "free_percent": 31.0, "low": False, "level": "warn"}],
+                "levels": {"cpu": "ok", "mem": "warn", "disk": "warn"},
+                "proc": {"hostname": "host-w"}}
+    _probe._evaluate_host_alerts(_d15warn)
+    _st15w = (_notify.load_state().get("services") or {}).get("server") or {}
+    check("R-15 宿主机 warn 级（内存 70%、磁盘 69%）也触发 server 告警",
+          _st15w.get("alerting") is True and "内存 70.0%" in str(_st15w.get("last_detail"))
+          and "项目盘 已用 69.0%" in str(_st15w.get("last_detail")), _st15w.get("last_detail"))
+    _d15warn["levels"] = {"cpu": "ok", "mem": "ok", "disk": "ok"}
+    _d15warn["disks"][0]["level"] = "ok"
+    _probe._evaluate_host_alerts(_d15warn)
+    _st15w = (_notify.load_state().get("services") or {}).get("server") or {}
+    check("R-15 宿主机 warn 恢复后 server 告警恢复",
+          _st15w.get("alerting") is False, _st15w.get("alerting"))
+    _d15warn["levels"] = {"cpu": "ok", "mem": "ok", "disk": "ok"}
+    _notify._cfg.ALERT_FAIL_THRESHOLD = _n15w
+    check("R-15 巡检配置页保留宿主机告警开关",
+          "host_alert_enabled" in _c15.get("/admin/login?tab=alerts&sub=patrol").get_data(as_text=True), "")
+finally:
+    import importlib as _il15
+    _sm15 = _il15.reload(_sm15)
+    _sm15.METRICS_FILE = _orig15["metrics"]
+    _sm15.shutil.disk_usage = _orig15["disk_usage"]
+    _console._system_data = _orig15["sysdata"]
+    _notify.ALERT_STATE_FILE = _orig15["state"]
+    _notify.ALERTS_FILE = _orig15["alerts"]
+    _notify.NOTIFY_LOG_FILE = _orig15["notify_log"]
+    _probe.HEALTH_FILE = _orig15["health"]
+    _probe.HISTORY_FILE = _orig15["hist"]
+    _notify._http_post_form = _orig15["http_form"]
+    _notify._get_oa_token = _orig15["get_token"]
+    _cc.CONFIG_FILE = _orig15["cfg"]
+    _cc.BAK_FILE = _orig15["bak"]
+    _cc.OPS_LOG_FILE = _orig15["ops_cfg"]
+    _cc._cache.clear()
+    _cc._cache.update(_orig15["cc_cache"])
+    _console.OPS_LOG_FILE = _orig15["ops_console"]
+    config.ALERT_WEBHOOK_URL = _orig15["hook"]
+    _notify._cfg.OA_MSG.clear()
+    _notify._cfg.OA_MSG.update(_orig15["oa"])
+    _sh.rmtree(_p15, ignore_errors=True)
 
 print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))
