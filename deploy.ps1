@@ -35,6 +35,20 @@ $excl = @(
     "--exclude=deploy.ps1", "--exclude=app copy.py", "--exclude=app*证*.py"
 )
 
+# 1.5 R-09 版本与发布记录：构建时写 version.json（版本 + git 短提交号），随包上传
+$verFile = Join-Path $PSScriptRoot "version.json"
+$ver = if ($env:APP_VERSION) { $env:APP_VERSION.Trim() } else { "1.0.0" }
+$commit = "unknown"
+try {
+    $g = (& git rev-parse --short HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $g) { $commit = ("$g").Trim() }
+} catch {}
+if (-not $DryRun) {
+    @{ version = $ver; commit = $commit; built_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss") } |
+        ConvertTo-Json -Compress | Set-Content -Encoding utf8 $verFile
+    Write-Host "version.json -> v$ver ($commit)" -ForegroundColor DarkGray
+}
+
 $tmp = Join-Path $env:TEMP "oa-deploy.tgz"
 try {
     # 3. 本地打包（不用管道，避开 Windows 下二进制流被转码的问题）
@@ -60,7 +74,9 @@ try {
     $restart = if ($RestartCmd) { $RestartCmd } else {
         "systemctl restart oa-permit-api 2>/dev/null || supervisorctl restart oa-permit-api 2>/dev/null || (pkill -f gunicorn.app:app; sleep 1; nohup bash start.sh >/dev/null 2>&1 </dev/null &)"
     }
-    $remote = "mkdir -p $RemotePath && cd $RemotePath && tar -xzf /tmp/oa-deploy.tgz && rm -f /tmp/oa-deploy.tgz && $restart"
+    # 远端重启后写一条发布记录（R-09）：用服务器上的 python3 读取已落盘的 version.json
+    $rec = "python3 config.py record-deploy '$env:USERNAME' 2>/dev/null || true"
+    $remote = "mkdir -p $RemotePath && cd $RemotePath && tar -xzf /tmp/oa-deploy.tgz && rm -f /tmp/oa-deploy.tgz && $restart && $rec"
     ssh @SSH_OPT -n $TARGET $remote 2>&1 |
         Where-Object { $_ -notmatch 'post-quantum|store now|openssh.com/pq' } | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "远端解包或重启失败" }

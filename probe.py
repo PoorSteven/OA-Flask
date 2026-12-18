@@ -1,11 +1,11 @@
-"""数据库 + 三个业务 API 的轻量健康探针。
+"""数据库 + 全部已注册业务流程的轻量健康探针。
 
 为什么不常驻后台线程：gunicorn 起 4 个 worker，每个都开线程就是 4 倍探测、
 还要加锁去重。改成"结果落盘 + 按需刷新"——谁打开后台发现结果超过
 EXIT_PROBE_INTERVAL_SECONDS（默认 3600 秒）就顺手检测一次。多 worker 同时
 检测的结果是一样的，最多多连两次库，无害。
 
-探针跑的是三个 service 的**真实查询函数**，不是另写一套 SQL。
+探针跑的是各 service 的**真实查询函数**（经 flows 注册表），不是另写一套 SQL。
 这样 OA 升级改了字段名、代码忘了跟着改（SQL Server 报 207 列名无效）时，
 探针会当场变红——这是"有时候能用有时候不能用"里最难发现的一类。
 
@@ -23,24 +23,23 @@ from datetime import datetime
 from config import BASE_DIR, SQLSERVER_CONFIG
 from db import DbError, get_db_connection
 from db_check import ERROR_HINTS, extract_error_code
-from services.exit_719 import query_doc_bundle_719
-from services.temp_exit_720 import query_doc_bundle_720
-from services.internal_exit_724 import query_doc_bundle_724
+from flows import FLOWS
 
 logger = logging.getLogger(__name__)
 
 HEALTH_FILE = os.path.join(BASE_DIR, "logs", "health.json")
+# R-03：每轮探针结果追加一行，滚动保留最近 MAX_HISTORY_LINES 行
+HISTORY_FILE = os.path.join(BASE_DIR, "logs", "probe_history.jsonl")
+MAX_HISTORY_LINES = 2000
 # 结果有效期：超过这个秒数，下次打开后台就重新检测
 INTERVAL = int(os.getenv("EXIT_PROBE_INTERVAL_SECONDS") or 3600)
 # 单个探针的最长容忍耗时，超过仍算成功但会标黄提示慢
 SLOW_MS = 3000
 
-# (标识, 显示名, 主表, 查询函数)。表名是代码里写死的常量，不来自用户输入。
-FLOWS = (
-    ("719", "出门证", "formtable_main_719", query_doc_bundle_719),
-    ("720", "物资临时出厂凭单", "formtable_main_720", query_doc_bundle_720),
-    ("724", "内部物资出门证", "formtable_main_724", query_doc_bundle_724),
-)
+# 流程清单（含表名/查询函数）统一从 flows 注册表来：新增流程只改 flows.py 一行。
+# 兼容导出：外部若有 `from probe import FLOWS` 取 ((tag,name,table,fn),...) 4 元组，保留同形态。
+_FLOWS_DEFS = FLOWS
+FLOWS = tuple((f.tag, f.name, f.table, f.query_fn) for f in _FLOWS_DEFS)
 
 
 def _ms(t0: float) -> int:
@@ -159,7 +158,120 @@ def run_checks() -> dict:
         "all_ok": db["ok"] and all(a["ok"] for a in apis.values()),
     }
     _save(data)
+    # R-03：本轮结果追加到 probe_history.jsonl（失败只记日志，不影响探针）
+    try:
+        _append_history(data)
+    except Exception:
+        logger.exception("写探针历史失败（忽略，探针结果已落盘）")
+    # R-02 告警状态机：落盘后再推进（告警发不出去/状态文件写失败都不能影响探针本身）
+    try:
+        from notify import evaluate_alerts
+
+        evaluate_alerts(data)
+    except Exception:
+        logger.exception("告警评估失败（忽略，探针结果已落盘）")
+    # R-03：每日巡检摘要（去重 + 发送失败都不影响探针）
+    try:
+        _maybe_daily_summary(data)
+    except Exception:
+        logger.exception("每日巡检摘要失败（忽略）")
     return data
+
+# ------------------------------------------------------------------ R-03 历史与日报
+def _history_entry(data: dict) -> dict:
+    apis = data.get("apis") or {}
+    return {
+        "ts": data.get("checked_at") or "",
+        "all_ok": bool(data.get("all_ok")),
+        "db_ok": bool((data.get("db") or {}).get("ok")),
+        "apis": [{"tag": t, "ok": bool((r or {}).get("ok")),
+                  "ms": (r or {}).get("ms"), "code": (r or {}).get("code")}
+                 for t, r in apis.items()],
+    }
+
+def _append_history(data: dict) -> None:
+    """追加一行到 probe_history.jsonl，超过 MAX_HISTORY_LINES 保留最近若干行。"""
+    os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+    with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(_history_entry(data), ensure_ascii=False) + "\n")
+    with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+    if len(lines) > MAX_HISTORY_LINES:
+        tmp = f"{HISTORY_FILE}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(lines[-MAX_HISTORY_LINES:])
+        os.replace(tmp, HISTORY_FILE)
+
+def read_history(limit: int = 10) -> list:
+    """读最近 limit 轮探针历史（旧→新），坏行跳过；无文件返回 []。"""
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines[-max(1, int(limit)):]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+def _summary_text(data: dict) -> str:
+    """每日巡检摘要文案：日期 · 正常服务数 · 近24h调用 · 错误 Top。"""
+    apis = data.get("apis") or {}
+    total = 1 + len(apis)
+    ok_n = (1 if (data.get("db") or {}).get("ok") else 0) + sum(1 for r in apis.values() if (r or {}).get("ok"))
+    day = (data.get("checked_at") or "")[5:10]
+    calls, fails, err_top = 0, 0, ""
+    try:
+        from logger_admin import aggregate_logs_since
+
+        rows = aggregate_logs_since(time.time() - 24 * 3600)
+        calls = len(rows)
+        cnt = {}
+        for r in rows:
+            sc = int(r.get("status_code") or 0)
+            if sc >= 400 or r.get("action") == "error":
+                fails += 1
+                cnt[sc or 500] = cnt.get(sc or 500, 0) + 1
+        err_top = "、".join(f"{c}×{n}" for c, n in sorted(cnt.items(), key=lambda x: -x[1])[:3]) or "无"
+    except Exception:
+        pass
+    return (f"【OA-Flask巡检】{day} · {ok_n}/{total} 服务正常 · 近24h调用 {calls} 次"
+            f"（失败 {fails}）· 错误 Top：{err_top}")
+
+def _maybe_daily_summary(data: dict) -> bool:
+    """跨过 EXIT_PROBE_DAILY_SUMMARY_AT 后当天首轮探针发一条摘要，每天最多一条。"""
+    import config as _c
+
+    at = str(getattr(_c, "PROBE_DAILY_SUMMARY_AT", "") or "").strip()
+    if not at:
+        return False
+    try:
+        hh, mm = [int(x) for x in at.split(":")[:2]]
+    except ValueError:
+        return False
+    now = datetime.now()
+    if (now.hour, now.minute) < (hh, mm):
+        return False
+    today = now.strftime("%Y-%m-%d")
+    from notify import _LOCK, _save_state, load_state, send_oa_message
+
+    with _LOCK:
+        state = load_state()
+        if state.get("last_daily_summary_date") == today:
+            return False
+        if not send_oa_message(_summary_text(data), "OA-Flask 每日巡检摘要"):
+            return False
+        state["last_daily_summary_date"] = today
+        _save_state(state)
+    return True
 
 
 def _save(data: dict) -> None:
@@ -183,6 +295,21 @@ def load_cached() -> dict:
         return None
 
 
+def _cache_fresh(cached) -> bool:
+    """落盘缓存是否仍在有效期内。checked_ts 损坏/缺失/未来时间一律不新鲜。
+
+    三处共用同一判据（后台页、/readyz、自检）：以前三处各写一份，
+    曾出现 checked_ts 被写坏（0/字符串）时一处放行另一处拦截的漂移。
+    """
+    if not cached:
+        return False
+    try:
+        age = time.time() - int(cached.get("checked_ts") or 0)
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age < INTERVAL
+
+
 def get_health(force: bool = False) -> dict:
     """后台页面入口：缓存还新就直接用，过期或强制才真的检测一次。
 
@@ -191,7 +318,7 @@ def get_health(force: bool = False) -> dict:
     """
     if not force:
         cached = load_cached()
-        if cached and (time.time() - int(cached.get("checked_ts") or 0)) < INTERVAL:
+        if _cache_fresh(cached):
             return cached
     try:
         return run_checks()

@@ -1,24 +1,20 @@
 import logging
 import re
+import threading
 import time
 from datetime import datetime
 from flask import Blueprint, request, jsonify, make_response, send_from_directory
 from config import (
     SPA_ROOT_DIR,
-    EXIT_OUTPUT_DIR,
-    EXIT_PUBLIC_URL_PREFIX,
-    TEMP_EXIT_OUTPUT_DIR,
-    TEMP_EXIT_PUBLIC_URL_PREFIX,
-    INTERNAL_EXIT_OUTPUT_DIR,
-    INTERNAL_EXIT_PUBLIC_URL_PREFIX,
     API_AUTH_TOKEN,
+    RATE_LIMIT_PER_MINUTE,
+    RATE_LIMIT_WINDOW_SECONDS,
 )
+from flows import FLOWS, flow_by_route
 from logger_admin import get_client_ip, record_api_log
 from db import DbError, describe_db_error, describe_connect_error
 from services.common import generate_or_read_page, verify_page_token, safe_compare
-from services.exit_719 import query_doc_bundle_719, build_h5_html_719
-from services.temp_exit_720 import query_doc_bundle_720, build_h5_html_720
-from services.internal_exit_724 import query_doc_bundle_724, build_h5_html_724
+import metrics as _metrics
 
 logger = logging.getLogger(__name__)
 permit_bp = Blueprint("permit_api", __name__)
@@ -71,15 +67,49 @@ def check_api_auth() -> bool:
     return safe_compare(token, API_AUTH_TOKEN)
 
 
+# ---- 进程内固定窗口限流（默认关，RATE_LIMIT_PER_MINUTE=0）----
+# 为什么不用现成限流库：OA 是内网单机 4 worker，IP 维度计数够用；
+# 多装一个依赖只为几十行计数不划算。窗口在进程内、worker 间不共享，
+# 这是已知取舍：真要全局限流上 Redis 时把 _hits 换成存储层即可。
+_rate_lock = threading.Lock()
+_rate_hits = {}  # (client_ip, window_start) -> count
+
+
+def is_rate_limited(client_ip: str) -> bool:
+    """固定时间窗口计数：超阈值返回 True。limit<=0 表示不限流（默认关）。"""
+    limit = RATE_LIMIT_PER_MINUTE
+    if limit <= 0:
+        return False
+    window = max(1, RATE_LIMIT_WINDOW_SECONDS)
+    now = time.time()
+    win_start = int(now // window) * window
+    key = (client_ip or "-", win_start)
+    with _rate_lock:
+        n = _rate_hits.get(key, 0) + 1
+        _rate_hits[key] = n
+        # 顺手清掉过期窗口的键，防止字典无限涨
+        if len(_rate_hits) > 4096:
+            for k in [k for k in _rate_hits if k[1] < win_start]:
+                _rate_hits.pop(k, None)
+    return n > limit
+
+
+# SPA 白名单正则：从 flows 注册表生成，新增流程自动多一个目录名。
+# 必须在模块级编译一次（不是每次请求），且 alternation 按长度降序排，
+# 防止 "exit" 抢先匹配掉 "temp-exit" 的前缀（正则左到右短路匹配）。
+_SPA_DIR_ALT = "|".join(sorted((f.dir_name for f in FLOWS), key=len, reverse=True))
+_SPA_RE = re.compile(r"^H5/(" + _SPA_DIR_ALT + r")/(\d+)\.html$")
+
+
 @permit_bp.route("/spa/<path:filename>")
 def serve_spa_file(filename):
-    """只放行 H5/{exit,temp-exit,internal-exit}/<数字>.html 三种形状。
+    """只放行 H5/<注册表目录>/<数字>.html 形状，目录来自 flows 注册表。
 
     正则白名单挡住 `../` 穿越（send_from_directory 本身也会拦，但先挡一层
     就不会出现路径探测的 404 噪音）；配了签名密钥时还要求 e/s 有效。
     """
     norm = filename.replace("\\", "/").lstrip("/")
-    m = re.match(r"^H5/(exit|temp-exit|internal-exit)/(\d+)\.html$", norm)
+    m = _SPA_RE.match(norm)
     if not m:
         return jsonify({"code": 403, "msg": "禁止访问该资源"}), 403
 
@@ -97,17 +127,33 @@ def serve_spa_file(filename):
     return resp
 
 
-def handle_build_route(output_dir: str, url_prefix: str, query_fn, render_fn):
-    """三个 build 接口的公共流程（三个路由只是传不同的目录/前缀/函数）。
+def handle_build_route(flow):
+    """build 接口的公共流程。flow 是 flows.FlowDefinition，路由只是传它。
 
-    顺序：鉴权 → 取单号 → 校验单号 → 生成或读缓存。
+    顺序：限流 → 鉴权 → 取单号 → 校验单号 → 生成或读缓存。
     每一步失败都写一条 api_access.jsonl，记录耗时、来源 IP、原始请求体，
     这样 OA 说"调不通"时，看日志就能判断是参数问题、鉴权问题还是库的问题。
+    400/401 不计入生成指标（没走到生成），404/503/500 计入失败。
     """
     t0 = time.perf_counter()
     now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     client_ip = get_client_ip()
     req_path = request.path
+
+    if is_rate_limited(client_ip):
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": "",
+            "status_code": 429,
+            "action": "error",
+            "duration_ms": dur,
+            "msg": f"请求过于频繁（限流 {RATE_LIMIT_PER_MINUTE} 次/{RATE_LIMIT_WINDOW_SECONDS} 秒）",
+        })
+        return jsonify({"code": 429, "msg": "Too Many Requests，请稍后重试"}), 429
 
     if not check_api_auth():
         dur = round((time.perf_counter() - t0) * 1000, 1)
@@ -163,7 +209,9 @@ def handle_build_route(output_dir: str, url_prefix: str, query_fn, render_fn):
         }), 400
 
     try:
-        res = generate_or_read_page(req_id, output_dir, url_prefix, query_fn, render_fn)
+        res = generate_or_read_page(req_id, flow.output_dir, flow.url_prefix, flow.query_fn, flow.render_fn)
+        _metrics.record_generation(flow.tag, ok=True)
+        _metrics.record_db(ok=True)
         dur = round((time.perf_counter() - t0) * 1000, 1)
         record_api_log({
             "timestamp": now_ts,
@@ -179,6 +227,7 @@ def handle_build_route(output_dir: str, url_prefix: str, query_fn, render_fn):
         })
         return jsonify(res)
     except LookupError as e:
+        _metrics.record_generation(flow.tag, ok=False)
         dur = round((time.perf_counter() - t0) * 1000, 1)
         record_api_log({
             "timestamp": now_ts,
@@ -197,6 +246,8 @@ def handle_build_route(output_dir: str, url_prefix: str, query_fn, render_fn):
         # 并在响应里带上出错的查询阶段 + 错误码 + 处置建议，排障不用翻日志猜
         dur = round((time.perf_counter() - t0) * 1000, 1)
         err_code, err_hint = describe_db_error(e.cause)
+        _metrics.record_generation(flow.tag, ok=False)
+        _metrics.record_db(ok=False, stage=e.stage)
         logger.error("数据库异常 stage=%s requestid=%s code=%s err=%s",
                      e.stage, req_id, err_code, e.cause, exc_info=True)
         record_api_log({
@@ -227,6 +278,7 @@ def handle_build_route(output_dir: str, url_prefix: str, query_fn, render_fn):
             resp["db"] = describe_connect_error(e.cause)
         return jsonify(resp), 503
     except Exception as e:
+        _metrics.record_generation(flow.tag, ok=False)
         dur = round((time.perf_counter() - t0) * 1000, 1)
         logger.exception("处理单据生成请求失败，requestid=%s", req_id)
         record_api_log({
@@ -244,40 +296,21 @@ def handle_build_route(output_dir: str, url_prefix: str, query_fn, render_fn):
         return jsonify({"code": 500, "msg": "服务处理异常，请稍后重试", "requestid": req_id}), 500
 
 
-@permit_bp.route("/api/exit-permit/build-by-req", methods=["POST", "GET", "OPTIONS"])
-def build_exit_permit():
-    """719 出门证。OPTIONS 预检直接由本函数返回 204。"""
-    if request.method == "OPTIONS":
-        return "", 204
-    return handle_build_route(
-        EXIT_OUTPUT_DIR,
-        EXIT_PUBLIC_URL_PREFIX,
-        query_doc_bundle_719,
-        build_h5_html_719,
+# 路由从 flows 注册表生成：新增流程只要在 flows.py 加一行，这里自动多一条路由，
+# 不用再手写第三次同样的三行。endpoint 名用 flow_<tag>，避免和 view 函数名撞。
+for _flow in FLOWS:
+    def _make_view(flow=_flow):
+        def _view():
+            if request.method == "OPTIONS":
+                return "", 204
+            return handle_build_route(flow)
+        _view.__name__ = f"build_flow_{flow.tag}"
+        return _view
+
+    permit_bp.add_url_rule(
+        _flow.route,
+        endpoint=f"build_flow_{_flow.tag}",
+        view_func=_make_view(),
+        methods=["POST", "GET", "OPTIONS"],
     )
-
-
-@permit_bp.route("/api/temp-exit-permit/build-by-req", methods=["POST", "GET", "OPTIONS"])
-def build_temp_exit_permit():
-    """720 物资临时出厂凭单。"""
-    if request.method == "OPTIONS":
-        return "", 204
-    return handle_build_route(
-        TEMP_EXIT_OUTPUT_DIR,
-        TEMP_EXIT_PUBLIC_URL_PREFIX,
-        query_doc_bundle_720,
-        build_h5_html_720,
-    )
-
-
-@permit_bp.route("/api/internal-exit-permit/build-by-req", methods=["POST", "GET", "OPTIONS"])
-def build_internal_exit_permit():
-    """724 内部物资出门证。"""
-    if request.method == "OPTIONS":
-        return "", 204
-    return handle_build_route(
-        INTERNAL_EXIT_OUTPUT_DIR,
-        INTERNAL_EXIT_PUBLIC_URL_PREFIX,
-        query_doc_bundle_724,
-        build_h5_html_724,
-    )
+del _flow

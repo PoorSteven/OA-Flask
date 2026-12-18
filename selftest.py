@@ -1,4 +1,5 @@
 """核心逻辑自检：签名 / 过期 / 缓存TTL / 原子写入。不依赖 Flask 运行时，直接跑。"""
+import json
 import os
 import sys
 import tempfile
@@ -10,6 +11,9 @@ os.environ["EXIT_H5_HMAC_SECRET"] = "selftest-secret"
 os.environ["EXIT_PAGE_TTL_SECONDS"] = "3600"
 os.environ["EXIT_CACHE_TTL_SECONDS"] = "1"
 os.environ["OA_DB_PASSWORD"] = "dummy-for-import"
+# 后台登录中心自检口令（隔离在测试进程内，不写真实 .env）
+os.environ["EXIT_PERMIT_API_TOKEN"] = "selftest-admin-token-123"
+os.environ["EXIT_ADMIN_REQUIRE_LOGIN"] = "1"
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -28,6 +32,8 @@ importlib.reload(common)
 
 def check(name, cond, detail=""):
     print(("  PASS " if cond else "  FAIL ") + name + (f"  {detail}" if detail else ""))
+    if cond:
+        globals()["_PASS_N"] = globals().get("_PASS_N", 0) + 1
     if not cond:
         raise AssertionError(name)
 
@@ -218,9 +224,10 @@ for svc in ("exit_719.py", "temp_exit_720.py", "internal_exit_724.py"):
     check(f"{svc} 不含内联 <style>", "<style>" not in py)
     check(f"{svc} 走 make_h5_builder", "make_h5_builder" in py)
 
-# 日志后台登录页是普通字符串，不是 f-string，里面出现 {{ }} 会让 CSS 全丢
-from logger_admin import _LOGIN_HTML
-check("登录页无 f-string 双大括号残留", "{{" not in _LOGIN_HTML and "}}" not in _LOGIN_HTML)
+# 登录卡已迁到 console_admin.render_login_page（f-string 自带 CSS），确认没残留双大括号
+from console_admin import render_login_page as _render_login_page
+_login_html = _render_login_page("/admin/login")
+check("登录页 CSS 已成单大括号（无 {{ 残留）且带样式", "{{" not in _login_html and "<style>" in _login_html and ".login-card{" in _login_html)
 
 
 print("[7] 流程状态映射（未归档不得显示为已审批）")
@@ -444,7 +451,7 @@ from config import MAX_CONTENT_LENGTH as _mcl
 
 check("MAX_CONTENT_LENGTH 为正整数", isinstance(_mcl, int) and _mcl > 0, _mcl)
 check("默认 32MB", _mcl == 32 * 1024 * 1024, _mcl)
-check("大于 AI 接口的 20MB 单图上限", _mcl > 20 * 1024 * 1024, _mcl)
+check("总闸足够宽裕（3 个 build 接口的 JSON 都远小于此）", _mcl > 20 * 1024 * 1024, _mcl)
 
 print("[13] CORS 白名单按主机名匹配（OA 域名/外网/内网三个入口都要放行）")
 from app import app as _app, _CORS_HOSTS as _hosts
@@ -510,4 +517,1249 @@ check("18456 被翻译", _code == 18456 and "登录被拒" in _hint, _hint[:30])
 _conn = describe_connect_error(_cause)
 check("连接提示带目标库与账号", "ecology" in _conn and "oaflask" in _conn, _conn[:60])
 
-print("\n全部通过")
+print("[12] 健康探活端点 + 请求追踪（毕设 5.x 可观测性要求）")
+_r = _c.get("/healthz")
+check("GET /healthz 200", _r.status_code == 200, _r.status_code)
+check("/healthz 带 version", _r.get_json().get("version") == config.APP_VERSION, _r.get_json())
+check("/healthz 带 X-Request-Id", bool(_r.headers.get("X-Request-Id")))
+check("/healthz 有 X-Frame-Options DENY", _r.headers.get("X-Frame-Options") == "DENY", _r.headers.get("X-Frame-Options"))
+check("/healthz 有 nosniff", _r.headers.get("X-Content-Type-Options") == "nosniff")
+
+_r = _c.get("/healthz", headers={"X-Request-Id": "trace-test-1"})
+check("合规 X-Request-Id 原样回写", _r.headers.get("X-Request-Id") == "trace-test-1", _r.headers.get("X-Request-Id"))
+
+_r = _c.get("/healthz", headers={"X-Request-Id": "!!!bad-chars!!!"})
+check("不合规 X-Request-Id 被替换", _r.headers.get("X-Request-Id") != "!!!bad-chars!!!"
+      and bool(_r.headers.get("X-Request-Id")), _r.headers.get("X-Request-Id"))
+
+# /readyz 的结论取决于 logs/health.json 是否新鲜（真实运行留下的缓存会让它变绿）。
+# 自检必须与磁盘状态解耦：把缓存目录指到空临时目录，构造"无新鲜探针"前提再断言。
+import probe as _probe
+_probe.HEALTH_FILE = os.path.join(tempfile.mkdtemp(), "health.json")
+_r = _c.get("/readyz")
+check("GET /readyz 无新鲜探针时 503 not_ready",
+      _r.status_code == 503 and _r.get_json().get("status") == "not_ready", _r.get_json())
+# 再造一份新鲜缓存，验证 /readyz 转绿 + 探针新鲜度三态（新鲜/过期/损坏）
+import json as _json, time as _time
+_probe._save({"checked_at": "2099-01-01 00:00:00", "checked_ts": int(_time.time()), "all_ok": True, "db": {}, "apis": {}})
+_r = _c.get("/readyz")
+check("GET /readyz 有新鲜探针且全绿时 200 ready",
+      _r.status_code == 200 and _r.get_json().get("status") == "ready", _r.get_json())
+check("_cache_fresh 新鲜缓存放行", _probe._cache_fresh({"checked_ts": int(_time.time())}))
+check("_cache_fresh 过期缓存拦截", not _probe._cache_fresh({"checked_ts": int(_time.time()) - _probe.INTERVAL - 1}))
+check("_cache_fresh 损坏 checked_ts 拦截", not _probe._cache_fresh({"checked_ts": "not-a-number"}))
+check("_cache_fresh 空缓存拦截", not _probe._cache_fresh(None))
+
+_r = _c.get("/no-such-path-xyz")
+check("未知路径返回 JSON 404 而不是 HTML",
+      _r.status_code == 404 and _r.get_json().get("code") == 404, _r.get_json())
+
+print("[14] flows 注册表（新增流程只加一行，路由/探针/后台全靠它生成）")
+from flows import FLOWS, validate_registry, get_flow, flow_by_route
+from routes.permit_api import _SPA_RE, is_rate_limited
+
+check("注册表含 719/720/724 三条", [f.tag for f in FLOWS] == ["719", "720", "724"], [f.tag for f in FLOWS])
+check("validate_registry() 无问题", validate_registry() == [], validate_registry())
+check("get_flow 按 tag 反查", get_flow("724") is not None and get_flow("724").name == "内部物资出门证")
+check("get_flow 查不到返回 None", get_flow("999") is None)
+check("flow_by_route 按路径反查", flow_by_route("/api/exit-permit/build-by-req").tag == "719")
+check("flow_by_route 查不到返回 None", flow_by_route("/api/nope") is None)
+check("dir_name 取 url_prefix 尾段", get_flow("719").dir_name == "exit")
+check("query_fn/render_fn 能解析",
+      callable(get_flow("719").query_fn) and callable(get_flow("719").render_fn))
+# 路由应由注册表自动生成，不用手写三条
+_eps = {r.endpoint for r in _app.url_map.iter_rules()}
+check("三条 build 路由已注册", all(f"permit_api.build_flow_{t}" in _eps for t in ("719", "720", "724")), _eps)
+# SPA 白名单正则从注册表生成：三个目录都放行，非注册目录与穿越拦截
+for _p, _want in [("H5/exit/123.html", True), ("H5/temp-exit/42.html", True),
+                  ("H5/internal-exit/355155.html", True), ("H5/evil/1.html", False),
+                  ("H5/exit/../config.py", False), ("H5/exit/abc.html", False)]:
+    check(f"SPA 正则 {_p} -> {'放行形状' if _want else '拦截'}", bool(_SPA_RE.match(_p)) == _want, _p)
+
+print("[15] 进程内限流（默认关；开时固定窗口计数超阈值拦截）")
+check("默认限流关（limit=0 时永不拦）", is_rate_limited("10.0.0.1") is False)
+import importlib as _il
+import routes.permit_api as _pa
+_orig_lim = _pa.RATE_LIMIT_PER_MINUTE
+_orig_win = _pa.RATE_LIMIT_WINDOW_SECONDS
+try:
+    _pa.RATE_LIMIT_PER_MINUTE = 3
+    _pa.RATE_LIMIT_WINDOW_SECONDS = 60
+    _hits = [is_rate_limited("10.9.9.9") for _ in range(5)]
+    check("阈值内放行、超阈值拦截", _hits == [False, False, False, True, True], _hits)
+    check("不同 IP 互不干扰", is_rate_limited("10.9.9.10") is False)
+finally:
+    _pa.RATE_LIMIT_PER_MINUTE = _orig_lim
+    _pa.RATE_LIMIT_WINDOW_SECONDS = _orig_win
+
+print("[16] /metrics 指标端点（Prometheus 文本格式，健康探针不计入）")
+_r = _c.get("/metrics")
+_text = _r.get_data(as_text=True)
+check("GET /metrics 200 且是文本格式", _r.status_code == 200 and "oa_page_generation_total" in _text, _r.status_code)
+check("/metrics 带 HELP/TYPE 头", "# TYPE oa_http_requests_total counter" in _text)
+check("/metrics 不计探活自身（无 healthz 行）", "path=\"/healthz\"" not in _text, _text[:200])
+
+print("[17] 后台登录中心 + 统一图形化大盘（单入口 /admin/login）")
+import auth_admin as _authz
+import console_admin as _console
+
+# 未登录：/admin/login 直接渲染登录卡（强制登录下不能 302 到自身成环）
+_r = _c.get("/admin/login")
+check("未登录 GET /admin/login 200 渲染登录卡", _r.status_code == 200 and b'name="token"' in _r.get_data(), _r.status_code)
+check("登录页含 next 隐藏字段与统一入口徽标", b'name="next"' in _r.get_data() and b"/admin/login" in _r.get_data())
+_r = _c.get("/admin/login?tab=logs")
+_body = _r.get_data(as_text=True)
+check("未登录带 tab 仍只给登录卡、不泄露日志页", _r.status_code == 200 and 'name="token"' in _body and "服务健康探针" not in _body and "<table" not in _body, _r.status_code)
+_r = _c.get("/admin/console/data")
+check("未登录 /admin/console/data 跳登录中心", _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+
+# 旧地址统一 302 到 /admin/login?tab=*（导航只留一个地址）
+for _old, _want in (
+    ("/admin/console", "/admin/login?tab=dash"),
+    ("/admin/services", "/admin/login?tab=services"),
+    ("/admin/change-token", "/admin/login?tab=settings"),
+    ("/admin/logs?path=/api/x&requestid=123", "/admin/login?tab=logs&requestid=123&path=/api/x"),
+):
+    _r = _c.get(_old)
+    check(f"旧地址 {_old.split('?')[0]} 302 到 {_want.split('?')[1]}",
+          _r.status_code == 302 and (_r.headers.get("Location") or "") == _want,
+          (_r.status_code, _r.headers.get("Location")))
+
+# 错误口令 401 且不种会话
+_r = _c.post("/admin/login", data={"token": "wrong-password"}, follow_redirects=False)
+check("错误口令登录 401", _r.status_code == 401 and b'name="token"' in _r.get_data(), _r.status_code)
+_r = _c.get("/admin/login")
+check("错误口令后仍未登录（回登录卡）", _r.status_code == 200 and b'name="token"' in _r.get_data(), _r.status_code)
+
+# 正确口令：先清登录失败计数（否则自检多次错误会触发锁定，干扰后续）
+_authz._login_state.clear()
+_r = _c.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"}, follow_redirects=False)
+check("正确口令登录后 302 回 /admin/login", _r.status_code == 302 and (_r.headers.get("Location") or "").endswith("/admin/login"), (_r.status_code, _r.headers.get("Location")))
+check("登录成功种会话 cookie", any("session=" in c for c in _r.headers.getlist("Set-Cookie")), _r.headers.getlist("Set-Cookie"))
+
+# 大盘：图形化指标卡 + 趋势 SVG + 服务健康卡 + 事件
+_r = _c.get("/admin/login")
+_html = _r.get_data(as_text=True)
+check("登录后 GET /admin/login 200 即大盘", _r.status_code == 200, _r.status_code)
+check("大盘含注册服务数与近24h统计文案", "注册 API 服务" in _html and "近 24 小时调用" in _html, "")
+check("大盘含三张服务卡（719/720/724）", "服务健康卡" in _html and all(t in _html for t in ("出门证", "物资临时出厂凭单", "内部物资出门证")), "")
+check("大盘含趋势 SVG 与错误分布区", "<svg" in _html and "近 24 小时调用趋势" in _html and "错误分布" in _html, "")
+check("大盘每卡下钻页内日志页签", "/admin/login?tab=logs&path=" in _html, "")
+check("页签统一指向 /admin/login?tab=", all(f'href="/admin/login?tab={t}"' in _html for t in ("dash", "services", "logs", "settings")), "")
+check("后台为深色科技主题（深色底 + 高亮激活页签 + 大点击区）", "color-scheme:dark" in _html and ".tabs a.on{" in _html and "padding:11px 22px" in _html and "min-height:42px" in _html, "")
+check("页面不再残留旧导航地址", 'href="/admin/console"' not in _html and 'href="/admin/services"' not in _html and 'href="/admin/logs' not in _html, "")
+# 异步局部刷新：大盘包在 #dashRoot 中，30s 只换片段不整页 reload
+check("大盘有 #dashRoot 容器与异步片段请求", 'id="dashRoot"' in _html and "/admin/login?tab=dash&frag=1" in _html, "")
+check("大盘不再整页 location.reload（仅异常兜底）", "if(_sig&&s!==_sig){location.reload();}" not in _html and "_swap(s)" in _html, "")
+_r = _c.get("/admin/login?tab=dash&frag=1")
+_frag = _r.get_data(as_text=True)
+check("frag=1 只返回大盘片段（无外壳/无 html/无 script）", _r.status_code == 200 and "class=\"kpis\"" in _frag and "<!DOCTYPE" not in _frag and "<html" not in _frag and "<script" not in _frag and "dashRoot" not in _frag, _frag[:80])
+check("frag=1 片段与整页 #dashRoot 内容一致", _frag.strip() in _html, "")
+_c2 = _app.test_client()
+_r = _c2.get("/admin/login?tab=dash&frag=1")
+check("未登录请求 frag=1 仍只给登录卡（不泄露片段）", _r.status_code == 200 and b'name="token"' in _r.get_data() and b'class="kpis"' not in _r.get_data(), _r.status_code)
+
+# 聚合单元：24h 分桶 / 错误分布
+_now_ts = _time.strftime("%Y-%m-%d %H:%M:%S")
+_hb = _console._hourly_buckets([{"timestamp": _now_ts, "status_code": 200}, {"timestamp": _now_ts, "status_code": 503}])
+check("趋势 24 根且当前小时分成功/失败", len(_hb) == 24 and _hb[-1]["ok"] == 1 and _hb[-1]["fail"] == 1, _hb[-1])
+check("非失败动作 action=error 也计入失败", _console._is_fail({"status_code": 200, "action": "error"}) is True)
+_ed = _console._error_distribution([{"status_code": 503}, {"status_code": 503}, {"status_code": 400}, {"status_code": 200}])
+check("错误分布只统计失败并按次数倒序", len(_ed) == 2 and _ed[0]["code"] == 503 and _ed[0]["count"] == 2 and _ed[0]["label"] == "数据库不可用" and _ed[1]["code"] == 400, _ed)
+
+# 页签内容
+_r = _c.get("/admin/login?tab=services")
+check("服务目录页签 200 且含主表与 build 路由", _r.status_code == 200 and "formtable_main_719" in _r.get_data(as_text=True) and "/api/exit-permit/build-by-req" in _r.get_data(as_text=True), _r.status_code)
+_r = _c.get("/admin/login?tab=logs")
+_html = _r.get_data(as_text=True)
+check("日志审计页签 200 且含探针面板与筛选表单", _r.status_code == 200 and "服务健康探针" in _html and 'name="tab" value="logs"' in _html, _r.status_code)
+check("日志页签保留立即检测链接（仍在本入口）", "/admin/login?tab=logs&probe=1" in _html, "")
+_r = _c.get("/admin/login?tab=settings")
+check("系统设置页签 200 含改口令表单", _r.status_code == 200 and "修改后台口令" in _r.get_data(as_text=True), _r.status_code)
+_r = _c.get("/admin/login?tab=bogus")
+check("非法 tab 回落大盘", _r.status_code == 200 and "注册 API 服务" in _r.get_data(as_text=True), _r.status_code)
+
+# 大盘 JSON（30s 静默刷新比对用）
+_r = _c.get("/admin/console/data")
+_j = _r.get_json() if _r.get_json() else {}
+check("GET /admin/console/data 200 JSON", _r.status_code == 200 and isinstance(_j, dict), _r.status_code)
+check("console/data 含三服务且每条有 route", len(_j.get("services") or []) == 3 and all(s.get("route") for s in _j.get("services") or []), str(_j)[:200])
+check("console/data 带 hourly/errors/events 三个大盘字段", len(_j.get("hourly") or []) == 24 and isinstance(_j.get("errors"), list) and isinstance(_j.get("events"), list), "")
+
+# R-04 探针过期黄条：过期显示（含过期分钟与立即检测入口），新鲜时不显示
+_b_stale = _console._stale_banner({"probe_fresh": False, "probe_age_minutes": 187, "checked_at": "2026-12-17 06:00:00"})
+check("R-04 过期黄条含过期分钟与立即检测入口", "已过期 187 分钟" in _b_stale and "tab=logs&probe=1" in _b_stale, _b_stale[:60])
+check("R-04 新鲜时不渲染黄条", _console._stale_banner({"probe_fresh": True, "checked_at": "x"}) == "")
+check("R-04 从未检测时提示尚未检测", "尚未检测" in _console._stale_banner({"probe_fresh": False, "probe_age_minutes": None}))
+
+# R-05 生效配置只读面板：口令只出特征不出明文（含首尾空白/#/引号判定）
+_orig_pwd = _console._config.SQLSERVER_CONFIG["password"]
+try:
+    _console._config.SQLSERVER_CONFIG["password"] = 'Sup3r#Secret! '
+    _cfg = dict(_console._settings_rows())
+    _feat = _cfg.get("数据库口令特征", "")
+    check("R-05 口令特征含长度/空白/# 且不含明文", "长度 14 位" in _feat and "首尾有空白：是" in _feat and "含 #：是" in _feat
+          and "Sup3r" not in _feat and "Secret" not in _feat, _feat)
+    _console._config.SQLSERVER_CONFIG["password"] = "plainpass"
+    check("R-05 纯口令判为无空白/无#/无引号", "首尾有空白：否" in dict(_console._settings_rows())["数据库口令特征"]
+          and "含 #：否" in dict(_console._settings_rows())["数据库口令特征"])
+finally:
+    _console._config.SQLSERVER_CONFIG["password"] = _orig_pwd
+_r = _c.get("/admin/login?tab=settings")
+_st = _r.get_data(as_text=True)
+check("R-05 设置页含只读配置表且不含口令明文", _r.status_code == 200 and "当前生效配置（只读）" in _st and "数据库口令特征" in _st and (not _orig_pwd or str(_orig_pwd) not in _st), _r.status_code)
+check("R-05 设置页展示近期操作区", "近期操作" in _st, "")
+
+# R-06 操作审计：种入 3 条（含 1 条坏行）→ 倒序、limit 生效、坏行跳过
+import tempfile as _tf
+_audit_tmp = _tf.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8")
+_audit_tmp.write("\n".join([
+    json.dumps({"ts": "2026-12-17 09:00:00", "event": "login", "ok": True, "ip": "10.0.0.1", "detail": "ok"}),
+    "not-json-line",
+    json.dumps({"ts": "2026-12-17 09:05:00", "event": "change_token", "ok": False, "ip": "10.0.0.2", "detail": "old_token_mismatch"}),
+    json.dumps({"ts": "2026-12-17 09:10:00", "event": "logout", "ok": True, "ip": "10.0.0.1", "detail": "ok"}),
+]) + "\n")
+_audit_tmp.close()
+_orig_audit_file = _authz.AUTH_LOG_FILE
+try:
+    _authz.AUTH_LOG_FILE = _audit_tmp.name
+    _ad = _console._read_admin_audit(20)
+    check("R-06 审计倒序读出 3 条且跳过坏行", len(_ad) == 3 and _ad[0]["event"] == "logout" and _ad[-1]["event"] == "login", [a["event"] for a in _ad])
+    check("R-06 limit 生效只取最近 2 条", len(_console._read_admin_audit(2)) == 2 and _console._read_admin_audit(2)[0]["event"] == "logout")
+    with _app.test_request_context("/admin/login?tab=settings"):
+        _s_html = _console._render_settings()
+    check("R-06 设置页渲染近期操作（中文事件名 + IP）", "近期操作" in _s_html and "退出" in _s_html and "10.0.0.1" in _s_html and "修改口令" in _s_html)
+    _authz.AUTH_LOG_FILE = os.path.join(tempfile.gettempdir(), "no_such_audit_file.jsonl")
+    check("R-06 审计文件不存在时返回空列表不报错", _console._read_admin_audit() == [])
+    with _app.test_request_context("/admin/login?tab=settings"):
+        check("R-06 空审计时页面显示暂无记录", "暂无记录" in _console._render_settings())
+finally:
+    _authz.AUTH_LOG_FILE = _orig_audit_file
+    try:
+        os.unlink(_audit_tmp.name)
+    except OSError:
+        pass
+
+# 限流：窗口内失败满阈值锁定（隔离测试 IP，不污染后续）
+_authz._login_state.clear()
+for _ in range(5):
+    _authz._register_login_fail("203.0.113.99")
+check("登录失败达阈值后锁定", _authz.is_login_locked("203.0.113.99"))
+_authz._login_state.pop("203.0.113.99", None)
+
+# 改口令：错误路径复用统一外壳渲染（不写真实 .env）
+_r = _c.post("/admin/change-token", data={"old_token": "bad-old", "new_token": "newtoken123456", "new_token2": "newtoken123456"}, follow_redirects=False)
+check("改 Token 旧口令不对拒绝 401 且回统一外壳", _r.status_code == 401 and "修改后台口令" in _r.get_data(as_text=True) and "当前口令不正确" in _r.get_data(as_text=True), _r.status_code)
+_r = _c.post("/admin/change-token", data={"old_token": "selftest-admin-token-123", "new_token": "short", "new_token2": "short"}, follow_redirects=False)
+check("改 Token 新口令过短 400", _r.status_code == 400 and "至少 8 位" in _r.get_data(as_text=True), _r.status_code)
+_r = _c.post("/admin/change-token", data={"old_token": "selftest-admin-token-123", "new_token": "newtoken123456", "new_token2": "different12345"}, follow_redirects=False)
+check("改 Token 两次不一致 400", _r.status_code == 400 and "不一致" in _r.get_data(as_text=True), _r.status_code)
+
+# 退出后回到登录卡
+_c.post("/admin/logout", follow_redirects=False)
+_r = _c.get("/admin/login")
+check("退出后 GET /admin/login 回登录卡", _r.status_code == 200 and b'name="token"' in _r.get_data(), _r.status_code)
+_r = _c.get("/admin/console/data")
+check("退出后数据接口跳登录", _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+
+print("[18] R-01 泛微 E9 OA 消息通道 + R-02 告警状态机（干跑 / 本地桩，不连库不联网）")
+import notify as _notify
+import rsa as _rsa
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading as _th
+import shutil as _sh
+import base64 as _b64
+import urllib.parse as _up
+
+_orig = (_notify._http_post, _notify._http_post_json, _notify._http_post_form)
+_orig_oa = dict(_notify._cfg.OA_MSG)
+_orig_files = (_notify.ALERT_STATE_FILE, _notify.ALERTS_FILE, _notify.NOTIFY_LOG_FILE)
+_nt_dir = tempfile.mkdtemp(prefix="selftest-notify-")
+_notify.ALERT_STATE_FILE = os.path.join(_nt_dir, "alert_state.json")
+_notify.ALERTS_FILE = os.path.join(_nt_dir, "alerts.jsonl")
+_notify.NOTIFY_LOG_FILE = os.path.join(_nt_dir, "notify.jsonl")
+
+# ---- RSA 加密：rsa 库生成的公钥（base64 无头）与标准 PEM 都能加密，解出原文一致
+_pub, _priv = _rsa.newkeys(1024)
+_pub_b64 = "".join(_pub.save_pkcs1("PEM").decode().splitlines()[1:-1])
+_pub_pem = _pub.save_pkcs1("PEM").decode()
+_c1 = _b64.b64decode(_notify._rsa_encrypt(_pub_b64, "secrit-中文"))
+_c2 = _b64.b64decode(_notify._rsa_encrypt(_pub_pem, "secrit-中文"))
+check("R-01 RSA 加密（无头 base64 / PEM）均可被私钥解回原文",
+      _rsa.decrypt(_c1, _priv).decode("utf-8") == "secrit-中文"
+      and _rsa.decrypt(_c2, _priv).decode("utf-8") == "secrit-中文")
+
+_called = []
+def _boom(*a, **k):
+    _called.append(a)
+    return False, 0, None, "should-not-be-called"
+
+# ---- 干跑：EXIT_OA_MSG_ENABLED=0 时不发网络请求、返回 False、只记日志
+_notify._cfg.OA_MSG.update(enabled=False, url="http://127.0.0.1:1/never", receivers=["u1"],
+                           code="1", appid="a", token_url="", timeout=1)
+_notify._http_post = _boom
+_notify._http_post_json = _boom
+_notify._http_post_form = _boom
+check("R-01 未启用时 send_oa_message 返回 False 且无网络请求",
+      _notify.send_oa_message("干跑消息") is False and _called == [], _called)
+_notify._http_post, _notify._http_post_json, _notify._http_post_form = _orig
+
+# ---- 本地 http.server 桩：模拟 E9 三步（regist/applytoken/sendCustomMessageSingle）
+# 服务端用客户端生成的公钥 spk 对 secrit 加密返回（与官方语义一致：客户端用 spk 加密 secrit 回传）
+_got = {"n": 0, "paths": [], "headers": [], "body": b"", "status": 200}
+_srv_priv = _rsa.newkeys(1024)
+_srv_spk = "".join(_srv_priv[0].save_pkcs1("PEM").decode().splitlines()[1:-1])
+_srv_secrit = "secrit-abc-123"
+
+class _H(BaseHTTPRequestHandler):
+    def _json(self, obj, status=200):
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n)
+        _got["n"] += 1
+        _got["paths"].append(self.path)
+        _got["headers"].append({k.lower(): v for k, v in self.headers.items()})
+        _got["body"] = body
+        if _got["status"] != 200:
+            return self._json({"status": False, "code": 500, "msg": "stub fail"}, _got["status"])
+        if self.path.endswith("/auth/regist"):
+            return self._json({"status": True, "code": 0, "msg": "ok", "spk": _srv_spk, "secrit": _srv_secrit})
+        if self.path.endswith("/auth/applytoken"):
+            try:
+                dec = _rsa.decrypt(_b64.b64decode(self.headers.get("secret") or ""), _srv_priv[1]).decode()
+            except Exception:
+                return self._json({"status": False, "code": 1, "msg": "bad secret"})
+            if dec != _srv_secrit:
+                return self._json({"status": False, "code": 1, "msg": "secret mismatch"})
+            return self._json({"status": True, "code": 0, "msg": "ok", "token": "tok-xyz", "expiresIn": 1800})
+        if self.path.endswith("/message/sendCustomMessageSingle"):
+            return self._json({"status": True, "code": 0, "msg": "ok"})
+        return self._json({"status": False, "code": 404, "msg": "no route"}, 404)
+    def log_message(self, *a):
+        pass
+
+_srv = HTTPServer(("127.0.0.1", 0), _H)
+_port = _srv.server_address[1]
+_th.Thread(target=_srv.serve_forever, daemon=True).start()
+
+try:
+    _notify._token.update(value="", exp=0.0, spk="", secrit="")
+    _notify._cfg.OA_MSG.update(enabled=True, url=f"http://127.0.0.1:{_port}",
+                               receivers=["101", "102"], code="207", appid="appid-test",
+                               cpk="", sender="1", token_url="", timeout=2)
+    check("R-01 启用后走 E9 三步发成功返回 True", _notify.send_oa_message("测试文本ABC") is True)
+    check("R-01 依次请求 regist → applytoken → sendCustomMessageSingle",
+          [p.split("/")[-1] for p in _got["paths"]] == ["regist", "applytoken", "sendCustomMessageSingle"], _got["paths"])
+    _hdrs = _got["headers"][-1]
+    check("R-01 发消息头带 appid/token/skipsession",
+          _hdrs.get("appid") == "appid-test" and _hdrs.get("token") == "tok-xyz" and _hdrs.get("skipsession") == "1", _hdrs.keys())
+    _form = {k: v[0] for k, v in _up.parse_qs(_got["body"].decode("utf-8")).items()}
+    check("R-01 form 体含 code/userIdList/creater/title/context",
+          _form.get("code") == "207" and _form.get("userIdList") == "101,102" and _form.get("creater") == "1"
+          and _form.get("title") and "测试文本ABC" in _form.get("context", ""), _form)
+    check("R-01 regist 头带 appid 且 cpk 缺省为 123；applytoken 头带 appid/time",
+          _got["headers"][0].get("appid") == "appid-test" and _got["headers"][0].get("cpk") == "123"
+          and _got["headers"][1].get("time") == "1800" and _got["headers"][1].get("secret"), _got["headers"][:2])
+
+    # 二次发送复用 token，不再重复 regist/applytoken
+    _got.update(n=0, paths=[])
+    check("R-01 token 缓存复用（只发消息，不再 regist/applytoken）",
+          _notify.send_oa_message("第二条") is True and _got["paths"] == ["/api/ec/dev/message/sendCustomMessageSingle"], _got["paths"])
+
+    # 业务失败：HTTP200 但 status=false / 500
+    _got["status"] = 500
+    _n_before = _got["n"]
+    check("R-01 桩返回 500 时返回 False 且不抛异常",
+          _notify.send_oa_message("失败文本") is False and _got["n"] == _n_before + 1)
+    _got["status"] = 200
+    _orig_form = _notify._http_post_form
+    _notify._http_post_form = lambda *a, **k: (True, 200, {"status": False, "code": 1, "msg": "无权限"}, "")
+    check("R-01 业务 status=false 判定为失败", _notify.send_oa_message("业务失败") is False)
+    _notify._http_post_form = _orig_form
+
+    _nt_log = open(_notify.NOTIFY_LOG_FILE, encoding="utf-8").read()
+    check("R-01 notify.jsonl 不含 secrit/token 明文",
+          "secrit-abc-123" not in _nt_log and "tok-xyz" not in _nt_log, _nt_log[:120])
+
+    # ---- 状态机：连续失败达阈值触发 / 冷却期 silence 不重复 / 连续成功恢复
+    _notify._cfg.OA_MSG.update(enabled=False)
+    def _res(db_ok=True, ok724=True):
+        return {
+            "db": {"ok": db_ok, "ms": 1, "msg": "db", "code": None if db_ok else 18456,
+                   "stage": "" if db_ok else "connect", "detail": "", "name": ""},
+            "apis": {
+                "719": {"ok": True, "ms": 1, "msg": "ok", "code": None, "stage": "", "name": "出门证"},
+                "720": {"ok": True, "ms": 1, "msg": "ok", "code": None, "stage": "", "name": "临时出门证"},
+                "724": {"ok": ok724, "ms": 1, "msg": "fail" if not ok724 else "ok",
+                        "code": None if ok724 else 207, "stage": "" if ok724 else "724.probe",
+                        "name": "内部物资出门证"},
+            },
+        }
+    for _f in (_notify.ALERT_STATE_FILE, _notify.ALERTS_FILE, _notify.NOTIFY_LOG_FILE):
+        if os.path.exists(_f):
+            os.unlink(_f)
+    _ev1 = _notify.evaluate_alerts(_res(ok724=False))
+    check("R-02 第 1 次失败未达阈值不发告警", [e for e in _ev1 if e["event"] == "trigger"] == [], _ev1)
+    _ev2 = _notify.evaluate_alerts(_res(ok724=False))
+    _trig = [e for e in _ev2 if e["event"] == "trigger"]
+    check("R-02 第 2 次连续失败触发告警（仅 724 一条，带错误码 207）",
+          len(_trig) == 1 and _trig[0]["service"] == "724" and _trig[0]["code"] == 207, _trig)
+    _ev3 = _notify.evaluate_alerts(_res(ok724=False))
+    check("R-02 冷却期内再失败只记 silence 不重复发",
+          any(e["event"] == "silence" and e["service"] == "724" for e in _ev3)
+          and not any(e["event"] == "trigger" for e in _ev3), _ev3)
+    _ev4 = _notify.evaluate_alerts(_res(ok724=True))
+    check("R-02 恢复 1 次未达恢复阈值不通知", not any(e["event"] == "recover" for e in _ev4), _ev4)
+    _ev5 = _notify.evaluate_alerts(_res(ok724=True))
+    _rec = [e for e in _ev5 if e["event"] == "recover"]
+    check("R-02 连续 2 次成功发恢复通知", len(_rec) == 1 and _rec[0]["service"] == "724", _rec)
+    _s724 = (_notify.load_state().get("services") or {}).get("724") or {}
+    check("R-02 状态落盘且恢复后复位（alerting=False, fail=0, ok=2）",
+          _s724.get("alerting") is False and _s724.get("fail_streak") == 0
+          and _s724.get("ok_streak") == 2, _s724)
+    with open(_notify.ALERTS_FILE, "r", encoding="utf-8") as _f:
+        _lines = [json.loads(x) for x in _f if x.strip()]
+    check("R-02 alerts.jsonl 合法 JSON 且字段齐全",
+          len(_lines) >= 3 and [x["event"] for x in _lines] == ["trigger", "silence", "recover"]
+          and all(k in _lines[0] for k in
+          ("ts", "service", "tag", "event", "ok", "ms", "code", "stage", "detail", "notified")), _lines[:1])
+    _ack1, _m1 = _notify.ack_alert("724", "自检员")
+    _ack2, _m2 = _notify.ack_alert("724", "自检员")
+    check("R-02 人工确认幂等（已恢复/已确认不重复写）", _ack1 and _ack2, (_m1, _m2))
+
+    # 数据库挂掉：API 探针必然一起失败，只发 db 一条，不刷 3 条重复消息
+    for _f in (_notify.ALERT_STATE_FILE, _notify.ALERTS_FILE, _notify.NOTIFY_LOG_FILE):
+        if os.path.exists(_f):
+            os.unlink(_f)
+    _notify.evaluate_alerts(_res(db_ok=False, ok724=False))
+    _evdb = _notify.evaluate_alerts(_res(db_ok=False, ok724=False))
+    _trigdb = [e for e in _evdb if e["event"] == "trigger"]
+    check("R-02 db 失败仅对 db 发 1 条 trigger（API 不重复告警）",
+          [e["service"] for e in _trigdb] == ["db"], [e["service"] for e in _trigdb])
+
+    # ---- 后台告警页：未配置给引导文案、可筛选、未登录 POST 被挡
+    _notify._cfg.OA_MSG.update(enabled=False)
+    _authz._login_state.clear()
+    _ca = _app.test_client()
+    _rl = _ca.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"}, follow_redirects=False)
+    check("R-02 测试用会话登录成功", _rl.status_code == 302, _rl.status_code)
+    _r = _ca.get("/admin/login?tab=alerts")
+    _ah = _r.get_data(as_text=True)
+    check("R-02 告警页 200 且未启用给引导文案与测试按钮",
+          _r.status_code == 200 and "告警通道" in _ah and "EXIT_OA_MSG_ENABLED=1" in _ah
+          and "发送测试消息" in _ah, _r.status_code)
+    check("R-02 告警页签在导航中", 'href="/admin/login?tab=alerts"' in _ah)
+    _r = _ca.get("/admin/login?tab=alerts&service=724&event=trigger")
+    check("R-02 告警页按服务/事件筛选 200 且渲染历史",
+          _r.status_code == 200 and "触发告警" in _r.get_data(as_text=True), _r.status_code)
+    _c3 = _app.test_client()
+    _r = _c3.post("/admin/alerts/test", follow_redirects=False)
+    check("R-02 未登录 POST 发送测试消息 302 挡回登录",
+          _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+    _r = _c3.post("/admin/alerts/ack", data={"service": "724"}, follow_redirects=False)
+    check("R-02 未登录 POST 确认告警 302 挡回登录",
+          _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+    # R-02.5 CSRF 同源校验：跨站 Origin/Referer 拒绝，同源放行，无来源头（脚本）放行
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Origin": "http://evil.example"}, follow_redirects=False)
+    check("R-02 跨站 Origin 的 POST 被 403 拒绝", _r.status_code == 403, _r.status_code)
+    _r = _ca.post("/admin/alerts/test", headers={"Referer": "http://evil.example/x.html"}, follow_redirects=False)
+    check("R-02 跨站 Referer 的 POST 被 403 拒绝", _r.status_code == 403, _r.status_code)
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Origin": "http://localhost"}, follow_redirects=False)
+    check("R-02 同源 Origin 的 POST 正常处理（非 403）", _r.status_code != 403, _r.status_code)
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"}, follow_redirects=False)
+    check("R-02 无 Origin/Referer 的 POST 按原约定放行（非 403）", _r.status_code != 403, _r.status_code)
+finally:
+    _srv.shutdown()
+    _srv.server_close()
+    _notify._http_post, _notify._http_post_json, _notify._http_post_form = _orig
+    _notify._cfg.OA_MSG.clear()
+    _notify._cfg.OA_MSG.update(_orig_oa)
+    (_notify.ALERT_STATE_FILE, _notify.ALERTS_FILE, _notify.NOTIFY_LOG_FILE) = _orig_files
+    _sh.rmtree(_nt_dir, ignore_errors=True)
+
+
+
+print("[19] R-03 探针历史 + 每日巡检摘要（临时目录，不连库不联网）")
+_p3_dir = tempfile.mkdtemp(prefix="selftest-probe3-")
+_orig_hist = _probe.HISTORY_FILE
+_orig_max = _probe.MAX_HISTORY_LINES
+_orig_state_file = _notify.ALERT_STATE_FILE
+_probe.HISTORY_FILE = os.path.join(_p3_dir, "probe_history.jsonl")
+_orig_daily = config.PROBE_DAILY_SUMMARY_AT
+try:
+    _d1 = {"checked_at": "2026-12-17 08:00:01", "all_ok": True, "db": {"ok": True},
+           "apis": {"719": {"ok": True, "ms": 1, "code": None}, "724": {"ok": True, "ms": 2, "code": None}}}
+    _d2 = {"checked_at": "2026-12-17 09:00:01", "all_ok": False, "db": {"ok": True},
+           "apis": {"719": {"ok": True, "ms": 1, "code": None}, "724": {"ok": False, "ms": 2, "code": 207}}}
+    _probe._append_history(_d1)
+    _probe._append_history(_d2)
+    _hist = _probe.read_history(10)
+    check("R-03 两次历史追加两行且字段齐全",
+          len(_hist) == 2 and all(k in _hist[0] for k in ("ts", "all_ok", "db_ok", "apis"))
+          and _hist[1]["apis"][1]["code"] == 207, _hist)
+    _probe.MAX_HISTORY_LINES = 5
+    for _i in range(7):
+        _probe._append_history(dict(_d1, checked_at=f"2026-12-17 10:00:{_i:02d}"))
+    _hist2 = _probe.read_history(10)
+    check("R-03 超过上限截断为最近 5 行", len(_hist2) == 5 and _hist2[-1]["ts"].endswith(":06"), len(_hist2))
+    _probe.MAX_HISTORY_LINES = _orig_max
+    _probe.HISTORY_FILE = os.path.join(_p3_dir, "not-exist.jsonl")
+    check("R-03 无历史文件时 read_history 返回 []", _probe.read_history(10) == [])
+    _probe.HISTORY_FILE = os.path.join(_p3_dir, "probe_history.jsonl")
+
+    # 每日摘要：跨过配置时刻才发，同日第二轮不重复
+    _sent = []
+    _notify._cfg.OA_MSG.update(enabled=True, url="http://127.0.0.1:1/x", appid="a", code="1",
+                               sender="1", receivers=["38"], timeout=1)
+    _notify._http_post_form = lambda *a, **k: (_sent.append(1) or (True, 200, {"status": True}, ""))
+    _notify._get_oa_token = lambda: "tok"
+    _notify._token.update(value="tok", exp=time.time() + 3600)
+    config.PROBE_DAILY_SUMMARY_AT = "00:00"
+    _notify.ALERT_STATE_FILE = os.path.join(_p3_dir, "alert_state.json")
+    _first = _probe._maybe_daily_summary(_d1)
+    _second = _probe._maybe_daily_summary(_d1)
+    check("R-03 当日首轮发摘要、第二轮不重复", _first is True and _second is False and len(_sent) == 1, (_first, _second, len(_sent)))
+    config.PROBE_DAILY_SUMMARY_AT = "23:59"
+    _notify.ALERT_STATE_FILE = os.path.join(_p3_dir, "alert_state2.json")
+    check("R-03 时刻未到不发摘要", _probe._maybe_daily_summary(_d1) is False)
+    config.PROBE_DAILY_SUMMARY_AT = ""
+    check("R-03 配置留空不发摘要", _probe._maybe_daily_summary(_d1) is False)
+    _txt = _probe._summary_text(_d2)
+    check("R-03 摘要文案含日期/服务正常数/近24h/错误Top", "【OA-Flask巡检】" in _txt and "服务正常" in _txt and "近24h调用" in _txt and "错误 Top" in _txt, _txt)
+
+    # 大盘历史摘要：有历史给可用率，无历史不报错
+    check("R-03 大盘 history 字段存在且可渲染", isinstance(_console._build_dashboard_data().get("history"), dict))
+    _probe.HISTORY_FILE = _orig_hist
+    check("R-03 无历史时 _history_summary 不抛异常", isinstance(_console._history_summary(), dict))
+finally:
+    _probe.HISTORY_FILE = _orig_hist
+    _probe.MAX_HISTORY_LINES = _orig_max
+    _notify.ALERT_STATE_FILE = _orig_state_file
+    config.PROBE_DAILY_SUMMARY_AT = _orig_daily
+    _sh.rmtree(_p3_dir, ignore_errors=True)
+
+
+
+print("[20] R-07 日志分页 + CSV 导出")
+import logger_admin as _la
+_p7_dir = tempfile.mkdtemp(prefix="selftest-logs-")
+_p7_file = os.path.join(_p7_dir, "api_access.jsonl")
+_orig_log = _la.ACCESS_LOG_FILE
+try:
+    with open(_p7_file, "w", encoding="utf-8") as _f:
+        for _i in range(25):
+            _f.write(json.dumps({
+                "timestamp": f"2026-12-17 10:00:{_i:02d}", "client_ip": "127.0.0.1",
+                "path": "/api/test", "requestid": f"REQ{_i:02d}", "action": "read_existing",
+                "status_code": 200, "duration_ms": _i, "msg": "中文说明",
+            }, ensure_ascii=False) + "\n")
+        _f.write("not-json 半行\n")
+    _la.ACCESS_LOG_FILE = _p7_file
+    # 前面的用例可能清过登录态，重新登录保证页签请求拿到日志页
+    _authz._login_state.clear()
+    _rl = _c.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"}, follow_redirects=False)
+    assert _rl.status_code == 302, _rl.status_code
+    _p7_all = _la.read_recent_logs(limit=100)
+    check("R-07 读全量 25 条且新的在前", len(_p7_all) == 25 and _p7_all[0]["requestid"] == "REQ24" and _p7_all[-1]["requestid"] == "REQ00", len(_p7_all))
+    _p7_p2 = _la.read_recent_logs(limit=10, offset=10)
+    check("R-07 offset=10 取第二页（REQ14..REQ05）", len(_p7_p2) == 10 and _p7_p2[0]["requestid"] == "REQ14" and _p7_p2[-1]["requestid"] == "REQ05", _p7_p2[0]["requestid"])
+    check("R-07 超出范围返回空列表", _la.read_recent_logs(limit=10, offset=100) == [])
+    _p7_f = _la.read_recent_logs(limit=5, req_filter="REQ1")
+    check("R-07 筛选后分页（REQ1x 共 10 条取前 5）", len(_p7_f) == 5 and all("REQ1" in r["requestid"] for r in _p7_f), len(_p7_f))
+
+    _r = _c.get("/admin/login?tab=logs&limit=10")
+    _h = _r.get_data(as_text=True)
+    check("R-07 页 1 limit=10 含下一页且不含上一页", _r.status_code == 200 and "下一页" in _h and "上一页" not in _h and "第 1 页 · 每页 10 条" in _h, _r.status_code)
+    _r = _c.get("/admin/login?tab=logs&limit=10&page=2")
+    _h = _r.get_data(as_text=True)
+    check("R-07 页 2 含上一页且保留 limit", "上一页" in _h and "第 2 页 · 每页 10 条" in _h and "limit=10" in _h, "")
+    _r = _c.get("/admin/login?tab=logs&limit=10&page=3")
+    _h = _r.get_data(as_text=True)
+    check("R-07 末页 5 条且无下一页", "第 3 页 · 每页 10 条" in _h and "本页 5 条" in _h and "下一页" not in _h, "")
+    _r = _c.get("/admin/login?tab=logs&limit=abc&page=-3")
+    check("R-07 非法 limit/page 参数回落默认不报错", _r.status_code == 200 and "第 1 页 · 每页 200 条" in _r.get_data(as_text=True), _r.status_code)
+    _r = _c.get("/admin/login?tab=logs&limit=99999")
+    check("R-07 limit 超上限夹到 500", "每页 500 条" in _r.get_data(as_text=True), "")
+
+    _r = _c.get("/admin/login?tab=logs&export=csv")
+    _raw = _r.get_data()
+    _txt = _raw.decode("utf-8-sig")
+    _lines = [l for l in _txt.splitlines() if l.strip()]
+    check("R-07 导出 CSV 200 且 Content-Type/Disposition 正确",
+          _r.status_code == 200 and _r.headers.get("Content-Type", "").startswith("text/csv")
+          and "attachment" in _r.headers.get("Content-Disposition", "") and ".csv" in _r.headers.get("Content-Disposition", ""),
+          (_r.headers.get("Content-Type"), _r.headers.get("Content-Disposition")))
+    check("R-07 导出带 BOM 且行数=25 条+表头", _raw.startswith(b"\xef\xbb\xbf") and len(_lines) == 26 and "REQ24" in _lines[1] and "REQ00" in _lines[-1], len(_lines))
+    _r = _c.get("/admin/login?tab=logs&action=error&export=csv")
+    _lines = [l for l in _r.get_data().decode("utf-8-sig").splitlines() if l.strip()]
+    check("R-07 导出按筛选条件（action=error 无数据仅表头）", len(_lines) == 1, len(_lines))
+    # 需求 §6：CSV 导出防公式注入（首字符 = + - @ 加单引号）
+    check("R-07 _csv_safe 对 = + - @ 首字符加单引号",
+          _console._csv_safe("=cmd|' /C calc'!A0") == "'=cmd|' /C calc'!A0"
+          and _console._csv_safe("+1") == "'+1" and _console._csv_safe("-1") == "'-1"
+          and _console._csv_safe("@SUM(1)") == "'@SUM(1)" and _console._csv_safe("正常") == "正常"
+          and _console._csv_safe(None) == "", "")
+    with open(_p7_file, "w", encoding="utf-8") as _f:
+        _f.write(json.dumps({"timestamp": "2026-12-17 11:00:00", "client_ip": "127.0.0.1",
+                             "path": "/api/test", "requestid": "=HYPERLINK(1)",
+                             "action": "read_existing", "status_code": 200, "duration_ms": 1,
+                             "msg": "@SUM(A1)"}, ensure_ascii=False) + "\n")
+    _raw_f = _c.get("/admin/login?tab=logs&export=csv").get_data().decode("utf-8-sig")
+    check("R-07 导出行中公式字段已加前缀不再以 =/@ 开头",
+          "'=HYPERLINK(1)" in _raw_f and "'@SUM(A1)" in _raw_f
+          and ",=HYPERLINK" not in _raw_f, _raw_f.splitlines()[-1])
+finally:
+    _la.ACCESS_LOG_FILE = _orig_log
+    _sh.rmtree(_p7_dir, ignore_errors=True)
+
+
+print("[21] R-08 单流程缓存清理（带审计）")
+_orig_ops = _console.OPS_LOG_FILE
+_orig_flows = _console.FLOWS
+_orig_spa = _console._config.SPA_ROOT_DIR
+import flows as _flows_mod
+_p8_root = tempfile.mkdtemp(prefix="selftest-cache8-")
+_spa_root = os.path.join(_p8_root, "spa")
+_dir719 = os.path.join(_spa_root, "H5", "exit")
+_dir720 = os.path.join(_spa_root, "H5", "temp-exit")
+_dir724 = os.path.join(_spa_root, "H5", "internal-exit")
+for _d in (_dir719, _dir720, _dir724):
+    os.makedirs(_d, exist_ok=True)
+# 各目录造缓存页 + 干扰文件（子目录、非 html、符号链接）
+for _d, _names in ((_dir719, ("A1.html", "A2.HTML")), (_dir720, ("B1.html",)), (_dir724, ("C1.html",))):
+    for _n in _names:
+        with open(os.path.join(_d, _n), "w", encoding="utf-8") as _f:
+            _f.write("<html>x</html>")
+with open(os.path.join(_dir719, "note.txt"), "w", encoding="utf-8") as _f:
+    _f.write("keep")
+os.makedirs(os.path.join(_dir719, "sub"), exist_ok=True)
+with open(os.path.join(_dir719, "sub", "S1.html"), "w", encoding="utf-8") as _f:
+    _f.write("<html>keep-sub</html>")
+_orig_flows = _flows_mod.FLOWS
+_new_flows = tuple(
+    _flows_mod.FlowDefinition(
+        tag=f.tag, name=f.name, table=f.table, output_dir=os.path.join(_spa_root, "H5", f.dir_name),
+        url_prefix="/spa/H5/" + f.dir_name, route=f.route, query_ref=f.query_ref, render_ref=f.render_ref,
+    ) for f in _flows_mod.FLOWS
+)
+_console.OPS_LOG_FILE = os.path.join(_p8_root, "admin_ops.jsonl")
+# 直接改模块内引用（_resolve_flow_for_clean 读 console_admin.FLOWS）
+_ca_mod = _console
+_orig_spa_cfg = _ca_mod._config.SPA_ROOT_DIR
+_ca_mod.FLOWS = _new_flows
+_ca_mod._config.SPA_ROOT_DIR = _spa_root
+try:
+    _f719 = _new_flows[0]
+    _f720 = _new_flows[1]
+    check("R-08 清理前 719 有 2 个缓存页", _console._cache_page_count(_dir719) == 2, _console._cache_page_count(_dir719))
+    _authz._login_state.clear()
+    _c8 = _app.test_client()
+    _rl = _c8.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"}, follow_redirects=False)
+    check("R-08 测试会话登录成功", _rl.status_code == 302, _rl.status_code)
+    _r = _c8.get("/admin/login?tab=dash")
+    _dh = _r.get_data(as_text=True)
+    check("R-08 服务卡含清空缓存按钮与确认提示",
+          _r.status_code == 200 and 'action="/admin/cache/clean"' in _dh and "清空缓存" in _dh
+          and "确认清空" in _dh and 'name="dir"' in _dh, _r.status_code)
+
+    # 只清 719
+    _r = _c8.post("/admin/cache/clean", data={"tag": "719", "dir": "exit"}, follow_redirects=False)
+    _loc = _r.headers.get("Location") or ""
+    check("R-08 登录后 POST 清理 302 回大盘并带结果",
+          _r.status_code == 302 and "/admin/login?tab=dash" in _loc and "clean_done=719" in _loc and "clean_n=2" in _loc, _loc)
+    check("R-08 719 顶层 html 清空（大小写扩展名都清）",
+          not os.path.exists(os.path.join(_dir719, "A1.html")) and not os.path.exists(os.path.join(_dir719, "A2.HTML")), os.listdir(_dir719))
+    check("R-08 719 的非 html/子目录 html 保留",
+          os.path.isfile(os.path.join(_dir719, "note.txt")) and os.path.isfile(os.path.join(_dir719, "sub", "S1.html")), os.listdir(_dir719))
+    check("R-08 其它流程（720/724）缓存页不受影响",
+          os.path.isfile(os.path.join(_dir720, "B1.html")) and os.path.isfile(os.path.join(_dir724, "C1.html")), "")
+    _r = _c8.get("/admin/login?tab=dash&clean_done=719&clean_n=2")
+    check("R-08 大盘显示清理成功提示", "已清空流程 719" in _r.get_data(as_text=True), "")
+
+    # 幂等：再清一次 0 个
+    _r = _c8.post("/admin/cache/clean", data={"tag": "719", "dir": "exit"}, follow_redirects=False)
+    check("R-08 重复清理幂等（0 个）", _r.status_code == 302 and "clean_n=0" in (_r.headers.get("Location") or ""), _r.headers.get("Location"))
+
+    # 目录不存在也幂等
+    _dir720_empty = os.path.join(_spa_root, "H5", "temp-exit")
+    _r = _c8.post("/admin/cache/clean", data={"tag": "720", "dir": "temp-exit"}, follow_redirects=False)
+    check("R-08 清理 720 只删自己的，719/724 仍不被动",
+          _r.status_code == 302 and not os.path.exists(os.path.join(_dir720, "B1.html"))
+          and os.path.isfile(os.path.join(_dir724, "C1.html")), _r.headers.get("Location"))
+
+    # dir 不匹配 → 拒绝
+    _r = _c8.post("/admin/cache/clean", data={"tag": "724", "dir": "exit"}, follow_redirects=False)
+    check("R-08 dir 与流程不匹配被拒且不删文件",
+          _r.status_code == 302 and "clean_err=1" not in (_r.headers.get("Location") or "")
+          and os.path.isfile(os.path.join(_dir724, "C1.html"))
+          and "cache_clean_denied" in open(_console.OPS_LOG_FILE, encoding="utf-8").read(), _r.headers.get("Location"))
+    _r = _c8.post("/admin/cache/clean", data={"tag": "999", "dir": "exit"}, follow_redirects=False)
+    check("R-08 未知流程被拒并带 clean_err 重定向",
+          _r.status_code == 302 and "clean_err=" in (_r.headers.get("Location") or "")
+          and "clean_done=" not in (_r.headers.get("Location") or ""), _r.headers.get("Location"))
+    _audit_lines = [json.loads(x) for x in open(_console.OPS_LOG_FILE, encoding="utf-8") if x.strip()]
+    check("R-08 审计记录了成功/被拒两类事件且带 tag/deleted/operator",
+          any(a["event"] == "cache_clean" and a.get("deleted") == 2 and a["tag"] == "719" for a in _audit_lines)
+          and any(a["event"] == "cache_clean_denied" and a["tag"] == "724" for a in _audit_lines)
+          and any(a["event"] == "cache_clean_denied" and a["tag"] == "999" for a in _audit_lines)
+          and all(k in _audit_lines[0] for k in ("ts", "event", "ok", "tag", "operator", "ip", "detail")), _audit_lines[:3])
+
+    # JSON 响应模式
+    _r = _c8.post("/admin/cache/clean", data={"tag": "724", "dir": "internal-exit"}, headers={"Accept": "application/json"})
+    _j = _r.get_json() or {}
+    check("R-08 Accept: json 返回结构化结果", _r.status_code == 200 and _j.get("ok") is True and _j.get("tag") == "724" and _j.get("deleted") == 1, _j)
+    _r = _c8.post("/admin/cache/clean", data={"tag": "888"}, headers={"Accept": "application/json"})
+    check("R-08 Accept: json 非法流程返回 400", _r.status_code == 400 and (_r.get_json() or {}).get("ok") is False, _r.status_code)
+
+    # 未登录被拒
+    _c8b = _app.test_client()
+    _r = _c8b.post("/admin/cache/clean", data={"tag": "719", "dir": "exit"}, follow_redirects=False)
+    check("R-08 未登录 POST 清理被 302 挡回登录且未删任何文件",
+          _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or "")
+          and os.path.isfile(os.path.join(_dir719, "sub", "S1.html"))
+          and os.path.isfile(os.path.join(_dir719, "note.txt")), _r.status_code)
+    check("R-08 未登录尝试也写入被拒审计",
+          any(a["event"] == "cache_clean_denied" for a in
+              [json.loads(x) for x in open(_console.OPS_LOG_FILE, encoding="utf-8") if x.strip()]), "")
+
+    # 越界保护：output_dir 指向 SPA 根/外部时拒绝
+    _bad_flow = _flows_mod.FlowDefinition(
+        tag="799", name="越界测试", table="t", output_dir=_p8_root,
+        url_prefix="/spa/H5/outside", route="/api/x", query_ref="services.common.text", render_ref="services.common.text",
+    )
+    _ca_mod.FLOWS = _new_flows + (_bad_flow,)
+    _outside = os.path.join(_p8_root, "outside.txt")
+    with open(_outside, "w", encoding="utf-8") as _f:
+        _f.write("x")
+    _r = _c8.post("/admin/cache/clean", data={"tag": "799"}, follow_redirects=False)
+    check("R-08 output_dir 越出 SPA 根被拒且不删除",
+          _r.status_code == 302 and os.path.isfile(_outside), _r.status_code)
+    _root_flow = _flows_mod.FlowDefinition(
+        tag="798", name="根目录测试", table="t", output_dir=_spa_root,
+        url_prefix="/spa/H5", route="/api/y", query_ref="services.common.text", render_ref="services.common.text",
+    )
+    _ca_mod.FLOWS = _new_flows + (_root_flow,)
+    _r = _c8.post("/admin/cache/clean", data={"tag": "798"}, follow_redirects=False)
+    check("R-08 output_dir 指向 SPA 根被拒", _r.status_code == 302 and os.path.isdir(_dir719), _r.status_code)
+
+    # 页面审计展示
+    _r = _c8.get("/admin/login?tab=settings")
+    _set_html = _r.get_data(as_text=True)
+    check("R-08 系统设置页展示运维操作审计", _r.status_code == 200 and "近期运维操作" in _set_html and "清空缓存" in _set_html, _r.status_code)
+    _r = _c8.get("/admin/login")
+    check("R-08 清理响应不泄露绝对路径", "selftest-cache8" not in _r.get_data(as_text=True), "")
+finally:
+    _console.OPS_LOG_FILE = _orig_ops
+    _ca_mod.FLOWS = _orig_flows
+    _ca_mod._config.SPA_ROOT_DIR = _orig_spa_cfg
+    _sh.rmtree(_p8_root, ignore_errors=True)
+
+print("[22] R-09 版本与发布记录")
+_orig_ver_file = _console._config.VERSION_FILE
+_orig_deploy_file = _console._config.DEPLOY_LOG_FILE
+_orig_commit_env = os.environ.get("APP_GIT_COMMIT")
+_orig_ver_env = os.environ.get("APP_VERSION")
+_p9 = tempfile.mkdtemp(prefix="selftest-r09-")
+_try = os.path.join(_p9, "deploy.jsonl")
+try:
+    # version.json 缺失不报错
+    _console._config.VERSION_FILE = os.path.join(_p9, "version.json")
+    check("R-09 缺失 version.json 不抛错且返回空", _console._config._read_version_file() == {}, _console._config._read_version_file())
+    # 坏 JSON 不报错
+    with open(_console._config.VERSION_FILE, "w", encoding="utf-8") as _f:
+        _f.write("{not-json")
+    check("R-09 坏 version.json 不抛错", _console._config._read_version_file() == {}, _console._config._read_version_file())
+    # 合法 version.json 读出 version/commit
+    with open(_console._config.VERSION_FILE, "w", encoding="utf-8") as _f:
+        json.dump({"version": "2.3.4", "commit": "abc1234"}, _f)
+    _vmeta = _console._config._read_version_file()
+    check("R-09 version.json 读出 version/commit",
+          _vmeta.get("version") == "2.3.4" and _vmeta.get("commit") == "abc1234", _vmeta)
+    check("R-09 无环境变量时 commit 取 version.json", _console._config._read_git_commit(_vmeta) == "abc1234", _console._config._read_git_commit(_vmeta))
+    os.environ["APP_GIT_COMMIT"] = "env9999"
+    check("R-09 环境变量 APP_GIT_COMMIT 优先于 version.json",
+          _console._config._read_git_commit(_vmeta) == "env9999", _console._config._read_git_commit(_vmeta))
+    os.environ.pop("APP_GIT_COMMIT", None)
+    check("R-09 没有任何来源时 commit=unknown",
+          _console._config._read_git_commit({}) == "unknown", _console._config._read_git_commit({}))
+
+    # Windows PowerShell 5.1 的 Set-Content -Encoding utf8 会写 BOM：version.json 仍必须可解析
+    with open(_console._config.VERSION_FILE, "w", encoding="utf-8-sig") as _f:
+        json.dump({"version": "2.3.4", "commit": "bom1234"}, _f)
+    _vm = _console._config._read_version_file()
+    check("R-09 带 BOM 的 version.json 仍可解析", _vm.get("commit") == "bom1234", _vm)
+
+    # record_deploy 写 deploy.jsonl
+    _console._config.DEPLOY_LOG_FILE = _try
+    _e1 = _console._config.record_deploy("tester-a")
+    _e2 = _console._config.record_deploy("tester-b")
+    check("R-09 record_deploy 返回字段齐全",
+          all(k in _e1 for k in ("ts", "version", "commit", "operator")) and _e1["operator"] == "tester-a", _e1)
+    _lines = [json.loads(x) for x in open(_try, encoding="utf-8") if x.strip()]
+    check("R-09 deploy.jsonl 追加 2 条且顺序正确",
+          len(_lines) == 2 and _lines[0]["operator"] == "tester-a" and _lines[1]["operator"] == "tester-b", _lines)
+
+    # read_deploy_log：新→旧，坏行跳过，limit 生效
+    with open(_try, "a", encoding="utf-8") as _f:
+        _f.write("not json\n")
+        _f.write(json.dumps({"ts": "2026-01-01 00:00:00", "version": "9.9.9", "commit": "deadbee", "operator": "badline-ok"}) + "\n")
+    _dl = _console.read_deploy_log(10)
+    check("R-09 read_deploy_log 新→旧且跳过坏行",
+          len(_dl) == 3 and _dl[0]["operator"] == "badline-ok" and _dl[-1]["operator"] == "tester-a", _dl)
+    check("R-09 read_deploy_log limit 生效", len(_console.read_deploy_log(2)) == 2, len(_console.read_deploy_log(2)))
+    _console._config.DEPLOY_LOG_FILE = os.path.join(_p9, "nope", "deploy.jsonl")
+    check("R-09 缺失 deploy.jsonl 返回空列表", _console.read_deploy_log(5) == [], _console.read_deploy_log(5))
+    _console._config.DEPLOY_LOG_FILE = _try
+
+    # 页脚与设置页渲染
+    _console.APP_VERSION = "2.3.4"
+    _console.APP_GIT_COMMIT = "abc1234"
+    _c9 = _app.test_client()
+    _authz._login_state.clear()
+    _rl9 = _c9.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"}, follow_redirects=False)
+    check("R-09 测试会话登录成功", _rl9.status_code == 302, _rl9.status_code)
+    _r = _c9.get("/admin/login?tab=dash")
+    _h9 = _r.get_data(as_text=True)
+    check("R-09 大盘页脚显示版本号与 commit",
+          _r.status_code == 200 and "v2.3.4" in _h9 and "abc1234" in _h9 and 'class="foot"' in _h9, _r.status_code)
+    check("R-09 大盘页脚显示最近发布", "最近发布" in _h9 and "badline-ok" in _h9, "")
+    _r = _c9.get("/admin/login?tab=settings")
+    _h9s = _r.get_data(as_text=True)
+    check("R-09 系统设置页展示发布记录表",
+          _r.status_code == 200 and "发布记录（最近 10 条）" in _h9s and "9.9.9" in _h9s and "deadbee" in _h9s, _r.status_code)
+    check("R-09 设置页版本行带提交号", "版本 / 提交号" in _h9s and "commit abc1234" in _h9s, "")
+
+    # 无发布记录时的空态
+    _empty_file = os.path.join(_p9, "empty_deploy.jsonl")
+    _console._config.DEPLOY_LOG_FILE = _empty_file
+    _r = _c9.get("/admin/login")
+    check("R-09 无发布记录时页脚显示暂无发布记录",
+          "暂无发布记录" in _r.get_data(as_text=True), "")
+    _r = _c9.get("/admin/login?tab=settings")
+    check("R-09 无发布记录时设置页显示空态",
+          "暂无发布记录" in _r.get_data(as_text=True), "")
+
+    # 命令行入口：拷一份 config.py 到临时目录跑，避免污染真实 logs/deploy.jsonl
+    import subprocess as _sp
+    _cli_dir = os.path.join(_p9, "cli")
+    os.makedirs(_cli_dir, exist_ok=True)
+    _sh.copy(os.path.join(_console._config.BASE_DIR, "config.py"), os.path.join(_cli_dir, "config.py"))
+    _env = dict(os.environ)
+    _env["APP_VERSION"] = "7.7.7"
+    _env["APP_GIT_COMMIT"] = "cafe123"
+    _cp = _sp.run([sys.executable, "config.py", "record-deploy", "cli-user"],
+                  capture_output=True, text=True, cwd=_cli_dir, env=_env)
+    _cli_out = (_cp.stdout or "").strip()
+    _cli_ok = _cp.returncode == 0 and "cli-user" in _cli_out and "7.7.7" in _cli_out and "cafe123" in _cli_out
+    _cli_log = os.path.join(_cli_dir, "logs", "deploy.jsonl")
+    check("R-09 config.py record-deploy 命令行可用且写入 logs/deploy.jsonl",
+          _cli_ok and os.path.isfile(_cli_log) and "cli-user" in open(_cli_log, encoding="utf-8").read(), _cli_out or _cp.stderr[:200])
+finally:
+    _console._config.VERSION_FILE = _orig_ver_file
+    _console._config.DEPLOY_LOG_FILE = _orig_deploy_file
+    if _orig_commit_env is None:
+        os.environ.pop("APP_GIT_COMMIT", None)
+    else:
+        os.environ["APP_GIT_COMMIT"] = _orig_commit_env
+    if _orig_ver_env is None:
+        os.environ.pop("APP_VERSION", None)
+    else:
+        os.environ["APP_VERSION"] = _orig_ver_env
+    _sh.rmtree(_p9, ignore_errors=True)
+
+print("[23] R-10 服务目录试跑一次")
+_orig_ops10 = _console.OPS_LOG_FILE
+_p10 = tempfile.mkdtemp(prefix="selftest-r10-")
+_ops10 = os.path.join(_p10, "admin_ops.jsonl")
+_console.OPS_LOG_FILE = _ops10
+
+
+def _ok_q10(rid):
+    return {"requestid": str(rid), "type": "INT", "items": [{"no": 1}, {"no": 2}], "snapshotAt": "x"}
+
+
+def _ok_r10(doc, data_hash=""):
+    return f"<html>{doc['requestid']}:{data_hash}</html>"
+
+
+def _db_err_q10(rid):
+    from db import DbError as _DE10
+    raise _DE10("724.main", Exception(207, "Invalid column name"))
+
+
+def _missing_q10(rid):
+    raise LookupError(rid)
+
+
+def _boom_r10(doc, data_hash=""):
+    raise RuntimeError("template missing")
+
+
+_orig_flows10 = _console.FLOWS
+_flow10 = [f for f in _orig_flows10 if f.tag == "724"][0]
+_flow10._cache[_flow10.query_ref] = _ok_q10
+_flow10._cache[_flow10.render_ref] = _ok_r10
+try:
+    _c10 = _app.test_client()
+    _authz._login_state.clear()
+    _rl10 = _c10.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"}, follow_redirects=False)
+    check("R-10 测试会话登录成功", _rl10.status_code == 302, _rl10.status_code)
+
+    # 页面：每行带「试跑」按钮（POST /admin/services/try_run）
+    _r = _c10.get("/admin/login?tab=services")
+    _h10 = _r.get_data(as_text=True)
+    check("R-10 服务目录每行有试跑按钮与隐藏 tag",
+          _r.status_code == 200 and _h10.count("action='/admin/services/try_run'") == len(_orig_flows10)
+          and _h10.count("class='mini'") >= len(_orig_flows10) and "name='tag'" in _h10, _h10.count("try_run"))
+
+    # 成功：内存渲染不落盘
+    _before_dirs = {f.tag: sorted(os.listdir(f.output_dir)) for f in _orig_flows10 if os.path.isdir(f.output_dir)}
+    _res = _console._api_try_run("724", "353228")
+    check("R-10 试跑成功返回结构齐全",
+          _res.get("ok") is True and _res.get("tag") == "724" and _res.get("requestid") == "353228"
+          and _res.get("name") == "内部物资出门证" and _res.get("stage") == ""
+          and isinstance(_res.get("ms"), int) and isinstance(_res.get("query_ms"), int)
+          and isinstance(_res.get("render_ms"), int)
+          and _res.get("html_len") == len("<html>353228:") + 32 + len("</html>") and _res.get("items") == 2, _res)
+    _after_dirs = {f.tag: sorted(os.listdir(f.output_dir)) for f in _orig_flows10 if os.path.isdir(f.output_dir)}
+    check("R-10 成功试跑不写缓存文件（落盘目录文件列表不变）", _before_dirs == _after_dirs, "")
+
+    # 未知流程
+    _res = _console._api_try_run("999", "1")
+    check("R-10 未知流程 ok=False stage=tag", _res.get("ok") is False and _res.get("stage") == "tag", _res)
+    # requestid 非法
+    _res = _console._api_try_run("724", "abc")
+    check("R-10 requestid 非法 stage=requestid", _res.get("ok") is False and _res.get("stage") == "requestid", _res)
+
+    # 查询阶段 DbError（带错误码/阶段/建议）
+    _flow10._cache[_flow10.query_ref] = _db_err_q10
+    _res = _console._api_try_run("724", "353228")
+    check("R-10 查询 DbError 带错误码/阶段/建议",
+          _res.get("ok") is False and _res.get("stage") == "724.main"
+          and _res.get("error_code") == 207 and "列名无效" in _res.get("hint", ""), _res)
+
+    # 单据不存在
+    _flow10._cache[_flow10.query_ref] = _missing_q10
+    _res = _console._api_try_run("724", "42")
+    check("R-10 单据不存在 stage=query", _res.get("ok") is False and _res.get("stage") == "query", _res)
+
+    # 渲染失败
+    _flow10._cache[_flow10.query_ref] = _ok_q10
+    _flow10._cache[_flow10.render_ref] = _boom_r10
+    _res = _console._api_try_run("724", "353228")
+    check("R-10 渲染异常 stage=render 且带 detail",
+          _res.get("ok") is False and _res.get("stage") == "render" and "template missing" in _res.get("detail", ""), _res)
+    _flow10._cache[_flow10.render_ref] = _ok_r10
+
+    # 自动取样例单（不传 requestid）：桩掉 db.get_db_connection 不连库
+    import db as _db_mod
+    _orig_conn10 = _db_mod.get_db_connection
+
+    class _Conn10:
+        def __init__(self, row):
+            self._row = row
+
+        def cursor(self, as_dict=True):
+            row = self._row
+
+            class _Cur:
+                def execute(self, sql, params=None):
+                    self.sql = sql
+
+                def fetchone(self):
+                    return row
+
+            return _Cur()
+
+        def close(self):
+            pass
+
+    _db_mod.get_db_connection = lambda: _Conn10({"requestId": 353999})
+    try:
+        _res = _console._api_try_run("724", "")
+        check("R-10 不传 requestid 自动取主表最新单",
+              _res.get("ok") is True and _res.get("requestid") == "353999", _res)
+    finally:
+        _db_mod.get_db_connection = _orig_conn10
+
+    _db_mod.get_db_connection = lambda: _Conn10(None)
+    try:
+        _res = _console._api_try_run("724", "")
+        check("R-10 主表无单据 stage=sample 且不抛错",
+              _res.get("ok") is False and _res.get("stage") == "sample", _res)
+    finally:
+        _db_mod.get_db_connection = _orig_conn10
+
+    _db_mod.get_db_connection = lambda: (_ for _ in ()).throw(Exception(208, "Invalid object name"))
+    try:
+        _res = _console._api_try_run("724", "")
+        check("R-10 读主表失败 stage=probe 带错误码",
+              _res.get("ok") is False and _res.get("stage") == "probe" and _res.get("error_code") == 208, _res)
+    finally:
+        _db_mod.get_db_connection = _orig_conn10
+
+    # HTTP 表单 POST：成功 / 失败横幅
+    _r = _c10.post("/admin/services/try_run", data={"tag": "724", "requestid": "353228"})
+    _h = _r.get_data(as_text=True)
+    check("R-10 表单 POST 试跑 200 且页面显示成功耗时",
+          _r.status_code == 200 and "试跑成功" in _h and "总耗时" in _h and "查询" in _h and "渲染" in _h, _r.status_code)
+    _ops10_lines = [json.loads(x) for x in open(_ops10, encoding="utf-8") if x.strip()]
+    check("R-10 试跑成功写审计 try_run 带 tag/耗时",
+          any(a.get("event") == "try_run" and a.get("tag") == "724" and a.get("ok") is True and a.get("ms=") is None
+              and "ms=" in str(a.get("detail")) for a in _ops10_lines), _ops10_lines[-2:])
+
+    _flow10._cache[_flow10.query_ref] = _db_err_q10
+    _r = _c10.post("/admin/services/try_run", data={"tag": "724", "requestid": "353228"})
+    _h = _r.get_data(as_text=True)
+    check("R-10 表单 POST 失败 200 且显示阶段与错误码",
+          _r.status_code == 200 and "试跑失败" in _h and "724.main" in _h and "207" in _h,
+          f"{_r.status_code} / {_h[-300:] if '试跑失败' not in _h else 'ok'}")
+    _ops10_lines = [json.loads(x) for x in open(_ops10, encoding="utf-8") if x.strip()]
+    check("R-10 试跑失败写审计 try_run_failed",
+          any(a.get("event") == "try_run_failed" and a.get("ok") is False and a.get("tag") == "724" for a in _ops10_lines), "")
+
+    # Accept: json 成功/失败
+    _flow10._cache[_flow10.query_ref] = _ok_q10
+    _r = _c10.post("/admin/services/try_run", data={"tag": "724", "requestid": "353228"},
+                   headers={"Accept": "application/json"})
+    _j = _r.get_json() or {}
+    check("R-10 Accept: json 成功 200 且字段齐全",
+          _r.status_code == 200 and _j.get("ok") is True and _j.get("requestid") == "353228"
+          and all(k in _j for k in ("ms", "query_ms", "render_ms", "html_len", "items", "stage",
+                                    "error_code", "hint", "detail", "tag", "name")), _j)
+    _r = _c10.post("/admin/services/try_run", data={"tag": "888"}, headers={"Accept": "application/json"})
+    check("R-10 Accept: json 未知流程 400 且 ok=False",
+          _r.status_code == 400 and (_r.get_json() or {}).get("ok") is False, _r.status_code)
+
+    # 未登录被拒并写审计
+    _c10b = _app.test_client()
+    _r = _c10b.post("/admin/services/try_run", data={"tag": "724"}, follow_redirects=False)
+    check("R-10 未登录 POST 试跑 302 回登录",
+          _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+    _r = _c10b.post("/admin/services/try_run", data={"tag": "724"},
+                    headers={"Accept": "application/json"}, follow_redirects=False)
+    check("R-10 未登录 Accept: json 返回 401", _r.status_code == 401, _r.status_code)
+    _ops10_lines = [json.loads(x) for x in open(_ops10, encoding="utf-8") if x.strip()]
+    check("R-10 未登录尝试写 try_run_denied 审计",
+          any(a.get("event") == "try_run_denied" and a.get("ok") is False for a in _ops10_lines), _ops10_lines[-1:])
+
+    # 系统设置页展示试跑审计
+    _r = _c10.get("/admin/login?tab=settings")
+    _hs = _r.get_data(as_text=True)
+    check("R-10 系统设置页展示试跑一次审计事件",
+          _r.status_code == 200 and "试跑一次" in _hs and "试跑一次（被拒）" in _hs, "")
+finally:
+    _console.OPS_LOG_FILE = _orig_ops10
+    _flow10._cache[_flow10.query_ref] = _ok_q10
+    _flow10._cache[_flow10.render_ref] = _ok_r10
+    _sh.rmtree(_p10, ignore_errors=True)
+
+print("[24] R-11 告警配置界面化 + 备用通道")
+_orig_ops11 = _console.OPS_LOG_FILE
+_orig_envfile11 = config._ENV_FILE
+_orig_basedir11 = config.BASE_DIR
+_orig_oa11 = dict(_notify._cfg.OA_MSG)
+_orig_hook11 = config.ALERT_WEBHOOK_URL
+_orig_httpjson11 = _notify._http_post_json
+_p11 = tempfile.mkdtemp(prefix="selftest-r11-")
+_env11 = os.path.join(_p11, ".env")
+with open(_env11, "w", encoding="utf-8") as _f:
+    _f.write("# test env\nEXIT_PERMIT_API_TOKEN=selftest-admin-token-123\nOA_DB_PASSWORD=top-secret-pwd\n"
+             "EXIT_H5_HMAC_SECRET=hmac-secret-xyz\nEXIT_OA_MSG_ENABLED=0\nEXIT_ALERT_FAIL_THRESHOLD=2\n")
+_console.OPS_LOG_FILE = os.path.join(_p11, "admin_ops.jsonl")
+config._ENV_FILE = _env11
+config.BASE_DIR = _p11
+try:
+    # 白名单写入：只改白名单键，其它行（口令/DB 口令/HMAC）逐字不变
+    _ok11, _why11 = config.write_env_keys({"EXIT_OA_MSG_ENABLED": "1", "EXIT_OA_MSG_RECEIVERS": "38",
+                                            "EXIT_ALERT_WEBHOOK_URL": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc"})
+    _env11_txt = open(_env11, encoding="utf-8").read()
+    check("R-11 白名单键写入 .env 成功", _ok11 is True and _why11 == "", _why11)
+    check("R-11 写入后白名单键为新值",
+          "EXIT_OA_MSG_ENABLED=1" in _env11_txt and "EXIT_OA_MSG_RECEIVERS=38" in _env11_txt
+          and "EXIT_ALERT_WEBHOOK_URL=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc" in _env11_txt, _env11_txt)
+    check("R-11 口令/DB口令/HMAC 等非白名单行逐字保留",
+          "EXIT_PERMIT_API_TOKEN=selftest-admin-token-123" in _env11_txt
+          and "OA_DB_PASSWORD=top-secret-pwd" in _env11_txt and "EXIT_H5_HMAC_SECRET=hmac-secret-xyz" in _env11_txt
+          and _env11_txt.startswith("# test env"), _env11_txt)
+
+    # 非白名单键被拒（口令/DB/HMAC 都不可写）
+    for _badkey in ("EXIT_PERMIT_API_TOKEN", "OA_DB_PASSWORD", "EXIT_H5_HMAC_SECRET", "PATH"):
+        _okb, _whyb = config.write_env_keys({_badkey: "hacked"})
+        check(f"R-11 非白名单键 {_badkey} 写入被拒且文件未变",
+              _okb is False and "白名单" in _whyb and "hacked" not in open(_env11, encoding="utf-8").read(), _whyb)
+    # 换行注入被拒
+    _okn, _whyn = config.write_env_keys({"EXIT_OA_MSG_RECEIVERS": "38\nOA_DB_PASSWORD=x"})
+    check("R-11 值含换行被拒（防注入新键）", _okn is False and "换行" in _whyn, _whyn)
+
+    # 热更新内存：只动白名单对应配置
+    config.apply_alert_env({"EXIT_OA_MSG_ENABLED": "1", "EXIT_OA_MSG_RECEIVERS": "38,39",
+                             "EXIT_ALERT_FAIL_THRESHOLD": "5", "EXIT_ALERT_RECOVER_THRESHOLD": "3",
+                             "EXIT_ALERT_COOLDOWN_SECONDS": "60", "EXIT_ALERT_WEBHOOK_URL": "https://example.com/hook"})
+    check("R-11 热更新生效（enabled/receivers/阈值/冷却/webhook）",
+          config.OA_MSG_ENABLED is True and config.OA_MSG["enabled"] is True
+          and config.OA_MSG["receivers"] == ["38", "39"] and config.ALERT_FAIL_THRESHOLD == 5
+          and config.ALERT_RECOVER_THRESHOLD == 3 and config.ALERT_COOLDOWN_SECONDS == 60
+          and config.ALERT_WEBHOOK_URL == "https://example.com/hook", "")
+    config.apply_alert_env({"EXIT_ALERT_COOLDOWN_SECONDS": "-5"})
+    check("R-11 越界值被夹到合法区间（-5 → 0，非负）", config.ALERT_COOLDOWN_SECONDS == 0, config.ALERT_COOLDOWN_SECONDS)
+
+    # 页面：白名单字段在表单里，口令类键不出现
+    _c11 = _app.test_client()
+    _authz._login_state.clear()
+    _c11.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _r = _c11.get("/admin/login?tab=alerts")
+    _h11 = _r.get_data(as_text=True)
+    check("R-11 告警页有配置表单（6 个白名单字段 + 保存路由）",
+          _r.status_code == 200 and "action=\"/admin/alerts/config\"" in _h11
+          and all(f'name="{k}"' in _h11 for k in config.ALERT_ENV_KEYS), _r.status_code)
+    check("R-11 告警页不回显任何口令类键名与口令值",
+          "EXIT_PERMIT_API_TOKEN" not in _h11 and "selftest-admin-token-123" not in _h11
+          and "OA_DB_PASSWORD" not in _h11 and "EXIT_H5_HMAC_SECRET" not in _h11, "")
+
+    # POST 成功：写入 .env + 热更新 + 审计
+    _r = _c11.post("/admin/alerts/config", data={
+        "EXIT_OA_MSG_ENABLED": "1", "EXIT_OA_MSG_RECEIVERS": "38",
+        "EXIT_ALERT_FAIL_THRESHOLD": "3", "EXIT_ALERT_RECOVER_THRESHOLD": "2",
+        "EXIT_ALERT_COOLDOWN_SECONDS": "900", "EXIT_ALERT_WEBHOOK_URL": ""})
+    _h11 = _r.get_data(as_text=True)
+    _ok_txt = open(_env11, encoding="utf-8").read()
+    check("R-11 POST 保存成功 200 且提示写入 .env",
+          _r.status_code == 200 and "告警配置已写入 .env" in _h11, _r.status_code)
+    check("R-11 POST 后 .env 与内存同步为表单值",
+          "EXIT_ALERT_FAIL_THRESHOLD=3" in _ok_txt and "EXIT_ALERT_COOLDOWN_SECONDS=900" in _ok_txt
+          and "EXIT_OA_MSG_RECEIVERS=38" in _ok_txt and config.ALERT_FAIL_THRESHOLD == 3
+          and config.ALERT_COOLDOWN_SECONDS == 900 and config.OA_MSG["receivers"] == ["38"], _ok_txt)
+    _ops11 = [json.loads(x) for x in open(_console.OPS_LOG_FILE, encoding="utf-8") if x.strip()]
+    check("R-11 保存写审计 alert_config 且不回显 Webhook 值",
+          any(a.get("event") == "alert_config" and a.get("ok") is True and "keys=" in str(a.get("detail"))
+              for a in _ops11), _ops11[-1:])
+    # 提交里夹带非白名单字段也不落盘
+    _r = _c11.post("/admin/alerts/config", data={
+        "EXIT_OA_MSG_ENABLED": "1", "EXIT_OA_MSG_RECEIVERS": "38", "EXIT_ALERT_FAIL_THRESHOLD": "3",
+        "EXIT_ALERT_RECOVER_THRESHOLD": "2", "EXIT_ALERT_COOLDOWN_SECONDS": "900",
+        "EXIT_ALERT_WEBHOOK_URL": "", "OA_DB_PASSWORD": "evil", "EXIT_PERMIT_API_TOKEN": "evil"})
+    _ok_txt2 = open(_env11, encoding="utf-8").read()
+    check("R-11 夹带口令字段被忽略（不写 .env）",
+          _r.status_code == 200 and "OA_DB_PASSWORD=top-secret-pwd" in _ok_txt2
+          and "evil" not in _ok_txt2, _r.status_code)
+
+    # 非法输入：400 + 不写文件
+    for _case, _form, _hint in (
+        ("接收人非数字", {"EXIT_OA_MSG_RECEIVERS": "abc", "EXIT_ALERT_FAIL_THRESHOLD": "2",
+                     "EXIT_ALERT_RECOVER_THRESHOLD": "2", "EXIT_ALERT_COOLDOWN_SECONDS": "0"}, "人员 ID"),
+        ("阈值为 0", {"EXIT_OA_MSG_RECEIVERS": "38", "EXIT_ALERT_FAIL_THRESHOLD": "0",
+                   "EXIT_ALERT_RECOVER_THRESHOLD": "2", "EXIT_ALERT_COOLDOWN_SECONDS": "0"}, "触发阈值"),
+        ("Webhook 非 http", {"EXIT_OA_MSG_RECEIVERS": "38", "EXIT_ALERT_FAIL_THRESHOLD": "2",
+                          "EXIT_ALERT_RECOVER_THRESHOLD": "2", "EXIT_ALERT_COOLDOWN_SECONDS": "0",
+                          "EXIT_ALERT_WEBHOOK_URL": "ftp://x"}, "Webhook"),
+        ("冷却超上限", {"EXIT_OA_MSG_RECEIVERS": "38", "EXIT_ALERT_FAIL_THRESHOLD": "2",
+                   "EXIT_ALERT_RECOVER_THRESHOLD": "2", "EXIT_ALERT_COOLDOWN_SECONDS": "999999"}, "冷却"),
+    ):
+        _r = _c11.post("/admin/alerts/config", data=_form)
+        check(f"R-11 非法输入被拒（{_case}）400 且不写 .env",
+              _r.status_code == 400 and _hint in _r.get_data(as_text=True)
+              and open(_env11, encoding="utf-8").read().strip() == _ok_txt2.strip(), _r.status_code)
+
+    # 未登录被拒
+    _c11b = _app.test_client()
+    _r = _c11b.post("/admin/alerts/config", data={"EXIT_OA_MSG_ENABLED": "1"}, follow_redirects=False)
+    check("R-11 未登录 POST 配置 302 回登录",
+          _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+
+    # 备用通道：OA 发不出去时自动走 Webhook 兜底（桩掉 HTTP，不联网）
+    _hook_calls = []
+    _notify._http_post_json = lambda url, payload, headers=None: (_hook_calls.append((url, payload)), (True, 200, {}, ""))[1]
+    _notify._cfg.OA_MSG.update(enabled=False, url="http://127.0.0.1:1/x", receivers=["38"], code="1", appid="a", token_url="")
+    config.OA_MSG["enabled"] = False
+    config.ALERT_WEBHOOK_URL = "https://example.com/hook"
+    _notify.NOTIFY_LOG_FILE = os.path.join(_p11, "notify.jsonl")
+    _okh, _msgh = _notify.send_test_message()
+    check("R-11 OA 未启用时测试消息走备用 Webhook 成功",
+          _okh is True and "备用 Webhook" in _msgh and len(_hook_calls) == 1
+          and "OA-Flask测试" in _hook_calls[0][1]["text"]["content"], _msgh)
+
+    # OA 已启用但发送失败 → Webhook 兜底
+    _hook_calls.clear()
+    _notify._cfg.OA_MSG.update(enabled=True)
+    config.OA_MSG["enabled"] = True
+    _notify._http_post_form = lambda *a, **k: (False, 500, None, "boom")
+    _okh2, _msgh2 = _notify.send_test_message()
+    check("R-11 OA 发送失败时由备用 Webhook 兜底",
+          _okh2 is True and "兜底" in _msgh2 and len(_hook_calls) == 1, _msgh2)
+
+    # 没有 Webhook 时仍如实失败
+    config.ALERT_WEBHOOK_URL = ""
+    _okh3, _msgh3 = _notify.send_test_message()
+    check("R-11 无 Webhook 时测试消息如实返回失败",
+          _okh3 is False and "测试消息发送失败" in _msgh3, _msgh3)
+
+    # 设置页展示 alert_config 审计
+    _r = _c11.get("/admin/login?tab=settings")
+    check("R-11 系统设置页展示修改告警配置审计事件",
+          _r.status_code == 200 and "修改告警配置" in _r.get_data(as_text=True), "")
+finally:
+    _console.OPS_LOG_FILE = _orig_ops11
+    config._ENV_FILE = _orig_envfile11
+    config.BASE_DIR = _orig_basedir11
+    config.OA_MSG.clear()
+    config.OA_MSG.update(_orig_oa11)
+    config.OA_MSG_ENABLED = bool(_orig_oa11.get("enabled"))
+    config.ALERT_WEBHOOK_URL = _orig_hook11
+    _notify._http_post_json = _orig_httpjson11
+    _sh.rmtree(_p11, ignore_errors=True)
+
+print("\n[25] 告警配置导出 Excel")
+import io as _io25
+import re as _re25
+import zipfile as _zip25
+_P25 = _console._alert_config_xlsx
+_orig_env25 = _console._alert_env_values
+_console._alert_env_values = lambda: {
+    "EXIT_OA_MSG_ENABLED": "1", "EXIT_OA_MSG_RECEIVERS": "38,39",
+    "EXIT_ALERT_FAIL_THRESHOLD": "2", "EXIT_ALERT_RECOVER_THRESHOLD": "2",
+    "EXIT_ALERT_COOLDOWN_SECONDS": "1800",
+    "EXIT_ALERT_WEBHOOK_URL": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=SECRET123"}
+_c25 = _app.test_client()
+try:
+    _r25 = _c25.get("/admin/alerts/config/export", follow_redirects=False)
+    check("R-11 导出 Excel 未登录被 302 挡回登录", _r25.status_code == 302, _r25.status_code)
+    _authz._login_state.clear()
+    _c25.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _r25 = _c25.get("/admin/alerts/config/export")
+    check("R-11 导出 xlsx 200 且 Content-Type/Disposition 正确",
+          _r25.status_code == 200
+          and _r25.headers.get("Content-Type", "").startswith("application/vnd.openxmlformats")
+          and "alert_config_" in _r25.headers.get("Content-Disposition", "")
+          and ".xlsx" in _r25.headers.get("Content-Disposition", ""), _r25.headers.get("Content-Type"))
+    _z25 = _zip25.ZipFile(_io25.BytesIO(_r25.get_data()))
+    _names = set(_z25.namelist())
+    _sheet = _z25.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    check("R-11 xlsx 结构完整（workbook/rels/sheet）",
+          {"[Content_Types].xml", "_rels/.rels", "xl/workbook.xml",
+           "xl/_rels/workbook.xml.rels", "xl/worksheets/sheet1.xml"} <= _names, sorted(_names))
+    check("R-11 xlsx 含全部 6 个白名单键与当前值",
+          all(k in _sheet for k in config.ALERT_ENV_KEYS) and "38,39" in _sheet
+          and ">2<" in _sheet and ">1800<" in _sheet, _sheet[:400])
+    check("R-11 xlsx 中 Webhook key 已脱敏（不含 SECRET123）",
+          "SECRET123" not in _sheet and "key=***" in _sheet, _sheet[-400:])
+    _h25 = _c25.get("/admin/login?tab=alerts").get_data(as_text=True)
+    check("R-11 告警配置表单有导出 Excel 按钮",
+          'href="/admin/alerts/config/export"' in _h25 and "导出 Excel" in _h25, "")
+    _bad = _console._xlsx_response("t", [["a", "=cmd|' /C calc'!A0", "<x>&\"y"]], "t.xlsx").get_data()
+    _badsheet = _zip25.ZipFile(_io25.BytesIO(_bad)).read("xl/worksheets/sheet1.xml").decode("utf-8")
+    check("R-11 xlsx 公式注入前缀单引号且 XML 已转义",
+          "'=cmd|" in _badsheet and "&lt;x&gt;&amp;" in _badsheet, _badsheet[-300:])
+finally:
+    _console._alert_env_values = _orig_env25
+    _authz._login_state.clear()
+
+print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))

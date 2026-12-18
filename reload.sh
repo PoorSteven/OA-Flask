@@ -97,6 +97,8 @@ echo
 
 if [ -n "${ACAO:-}" ] && echo "$BODY" | grep -q "received"; then
     echo "== ✔ 成功：CORS 已放行 + 新代码已生效。刷新 OA 页面即可。"
+    # R-09：重启成功后追加一条发布记录（时间/版本/提交号/操作人），失败不影响退出码
+    (python3 config.py record-deploy "${SUDO_USER:-${USER:-$(whoami)}}" 2>/dev/null || python config.py record-deploy "${USER:-$(whoami)}" 2>/dev/null || true)
 else
     echo "== ✘ 仍是旧行为。把下面信息回传："
     echo "--- 当前 5000 进程 ---"

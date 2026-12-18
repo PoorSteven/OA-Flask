@@ -46,7 +46,7 @@
 
 **它不是电子签章，不承担法律效力。** 三个模板底部都固定写明"签字与印章仍以纸质单据为准"。
 
-> 附带能力：同一进程里还挂了一个 `/api/ai-detect`（AI 生成图片取证），见 [12.4](#124-ai-detect-是附带能力与单据核验无关)。它与单据流程无关，不想要可以整个摘掉。
+> 本服务只做单据核验这一件事。早期试验过的 `/api/ai-detect`（AI 图片取证）已下线删除，不要再引用。
 
 ---
 
@@ -54,21 +54,24 @@
 
 ```
 OA-Flask/
-├── app.py                     应用装配层
-│                              蓝图注册 · CORS 白名单 · ProxyFix · 启动前配置自检
+├── app.py                     应用工厂 create_app() 装配层
+│                              蓝图注册 · CORS 白名单 · ProxyFix · 请求追踪(X-Request-Id)
+│                              · /healthz 与 /readyz · 统一 JSON 错误 · 安全响应头
 ├── config.py                  配置唯一来源
-│                              只读环境变量 + .env；含 check_db_config()
+│                              只读环境变量 + .env；_env_int 安全解析；含 check_db_config()
 ├── db.py                      SQL Server 访问（只读账号，仅 SELECT）
 │                              连接 · DbError(阶段名) · 4 个字段解析器 · 流程状态 · 流转日志
-├── logger_admin.py            jsonl 日志读写 + /admin/logs 后台
-├── selftest.py                102 项逻辑自检，不连库、不依赖 Flask 运行时
+├── logger_admin.py            jsonl 访问日志读写与聚合（含 trace_id）；后台页面在 console_admin
+├── auth_admin.py              后台登录中心：统一登录/登出/改 Token/登录审计（/admin/login）
+├── console_admin.py           统一后台 /admin/login 渲染（登录卡 + 大盘/服务目录/日志审计/系统设置）与只读聚合
+├── probe.py                   健康探针：数据库 + 三个流程跑真实查询，结果落盘 health.json
+├── selftest.py                196 项逻辑自检，不连库，含健康端点/追踪断言
 ├── db_check.py                数据库连通性诊断，把错误码翻译成处置步骤
 ├── requirements.txt           5 个依赖
 ├── .env.example               环境变量模板 + OA 对接说明
 │
 ├── routes/
 │   ├── permit_api.py          业务接口：3 个 build + /spa 文件服务
-│   └── ai_probe_api.py        图片取证接口（独立能力）
 │
 ├── services/
 │   ├── common.py              ★ 核心公共层
@@ -76,7 +79,6 @@ OA-Flask/
 │   ├── exit_719.py            719 查库 + 组装
 │   ├── temp_exit_720.py       720 查库 + 组装
 │   ├── internal_exit_724.py   724 查库 + 组装
-│   └── ai_probe.py            图片取证实现（独立能力）
 │
 ├── templates/                 ★ 三个 H5 版式，HTML 全部在这里
 │   ├── exit_719.html
@@ -108,6 +110,12 @@ OA-Flask/
         │  POST /api/{exit|temp-exit|internal-exit}-permit/build-by-req
         │  {"requestid": "353228"}
         ▼
+┌──────────────────────────────────────────────────────────┐
+│ 装配层   app.py:create_app()                             │
+│   before_request 定 trace_id → CORS/安全头 → 统一 JSON 错误│
+│   /healthz（存活） · /readyz（只读探针缓存判就绪）          │
+└───────────────────────────┬──────────────────────────────┘
+                            ▼
 ┌──────────────────────────────────────────────────────────┐
 │ 接入层   routes/permit_api.py                             │
 │   check_api_auth()  →  extract_req_id()  →  is_valid()   │
@@ -194,6 +202,10 @@ def text(val) -> str:
 以 `POST /api/internal-exit-permit/build-by-req` 为例：
 
 ```
+ 0. 追踪 ID            app.py before_request 定 g.trace_id
+                       （调用方 X-Request-Id 合规则原样用，否则 uuid4 hex）
+                       记日志时 logger_admin.record_api_log() 从 g 统一注入，
+                       响应头回写同名 X-Request-Id；日志格式也带 [trace_id]
  1. OPTIONS 预检       app.py::handle_preflight 直接回 204 + CORS 头（若 Origin 在白名单）
  2. 鉴权               check_api_auth()
                        EXIT_PERMIT_API_TOKEN 为空 → 放行
@@ -357,19 +369,44 @@ url  = /spa/H5/{dir}/{requestid}.html?e={exp}&s={sig}  # TTL>0
 
 `exp` 参与签名，所以「带过期签名的 URL 删掉 `e` 参数」不会变成永久链接：删了 `e` 就按 `exp=0` 校验，签名不符，依旧 403。
 
-### 6.3 `GET|POST /admin/logs` —— 运维后台
+### 6.3 后台：统一入口 `/admin/login`（图形化大盘 + 页签）
 
-浏览器直接打开，不是 API。自带 5 张统计卡片（记录数 / 直接读取 / 首次生成 / 异常数 / 平均耗时）、表格、三个筛选器（单据 ID / 接口 / 动作）。
+浏览器用的页面，不是 API。**全部后台页面只有一个地址 `/admin/login`**：未登录时渲染登录卡，登录后渲染带页签的运维外壳，页签切换用 `?tab=dash|services|logs|alerts|settings` 在页内完成，地址栏不会在多个 `/admin/*` 之间乱跳。旧地址 `/admin/console`、`/admin/services`、`/admin/logs`、`/admin/change-token` 一律 302 落到对应页签（保留筛选参数），仅作兼容。
 
-登录方式：配置了 `EXIT_PERMIT_API_TOKEN` 时，页面**自身是一个登录表单**，需在表单里填 Token（POST 到同一路径），成功后在 session 里记 `admin_ok=True`。不是 `?token=xxx` 这种 URL 参数 —— 那样 Token 会留在浏览器历史和日志里。
+| 功能 | 地址 | 说明 |
+|---|---|---|
+| 登录 / 登出 | `GET|POST /admin/login`、`GET|POST /admin/logout` | 未登录 GET 直接渲染登录卡（不再 302 到自身）。「记住我」种 7 天 permanent 会话，普通登录按会话 TTL（默认 8 小时）。校验在 `auth_admin.admin_login`，页面渲染在 `console_admin.admin_login_page` |
+| 大盘（默认页签） | `GET /admin/login`（`tab=dash`） | 4 张指标卡（注册 API 服务数 / 数据库探针 / 近 24 小时调用与成功率 / 近 24 小时失败数）+ 近 24h 调用趋势（纯 SVG 柱图：蓝=成功、红=失败，24 个小时桶）+ 错误分布横条（按失败状态码聚合，人话映射）+ 3 张服务健康卡（状态灯、成功率、平均耗时、24h 次数、缓存页数、探针异常展开）+ 最近异常事件；整卡下钻到 `?tab=logs&path=<路由>`；页面每 30 秒静默比对 `/admin/console/data`，有变化时只拉 `GET /admin/login?tab=dash&frag=1` 替换 `#dashRoot` 内部 HTML（不整页 reload，筛选/滚动/其它页签状态不丢） |
+| 服务目录 | `GET /admin/login?tab=services` | 注册表全部字段平铺：tag / 名称 / 主表 / 构建路由 / 缓存目录与 URL 前缀 / 落盘目录 / 查看该接口日志（`flows.py` 注册表驱动，新增流程自动出现在大盘与目录） |
+| 日志审计 | `GET /admin/login?tab=logs` | 服务健康探针面板（含「立即检测」`?probe=1` 强制复测）、5 张统计卡片（记录数 / 直接读取 / 首次生成 / 异常数 / 平均耗时）、筛选器（单据 ID / 接口 / 动作，GET 到 `/admin/login` 带 hidden `tab=logs`）与日志表格 |
+| 告警 | `GET /admin/login?tab=alerts`、`POST /admin/alerts/test`、`POST /admin/alerts/ack` | 告警通道状态（已启用/未配置 + 上次发送结果 + 规则阈值）、「发送测试消息」按钮（`EXIT_OA_MSG_ENABLED=0` 时只记日志不发网络）、最近 50 条告警记录（可按服务/事件筛选，含触发/冷却/恢复/人工确认），未配齐时页面给 `.env` 引导；写操作守登录，审计入 `admin_auth.jsonl`（alert_test / alert_ack） |
+| 告警（OA 消息口径） | `.env`：`EXIT_OA_MSG_ENABLED=1`、`EXIT_OA_MSG_URL=http://<oa-host>:<port>`、`EXIT_OA_MSG_APPID`、`EXIT_OA_MSG_CODE`、`EXIT_OA_MSG_SENDER`、`EXIT_OA_MSG_RECEIVERS`（逗号分隔 userIdList）；可选 `EXIT_OA_MSG_TOKEN_URL`（空则用 URL 的 scheme://host:port）、`EXIT_OA_MSG_CPK`（空按 123）、`EXIT_OA_MSG_TIMEOUT`、`EXIT_OA_MSG_TOKEN_TTL` | 泛微 E9 官方链路：`POST /api/ec/dev/auth/regist`（appid+cpk → spk+secrit）→ `POST /api/ec/dev/auth/applytoken`（appid+time+secret=RSA(spk,secrit) → token，进程内缓存）→ `POST /api/ec/dev/message/sendCustomMessageSingle`（头 appid/token/skipsession=1，form 体 code/userIdList/creater/title/context）。OA 侧配置位置：**后台 → 应用中心 → 消息中心 → 消息类型设置**（`MainMenuInfo.id=15003`，父级 `10004 /middlecenter/AppIndex.jsp`，`relatedModuleId=28`=`应用中心`；子菜单含消息中心配置/提醒设置维护/消息订阅设置/订阅日志/推送日志/广播类型）。**不在「集成中心 → 功能集成」**（那十二项都不用于普通消息推送），若菜单不可见查 `SystemRights` 消息权限项（2377/2378/2379/2380/2382）。两项前置缺一不可：APPID 须已在 `ECOLOGY_BIZ_EC`（否则 regist 报「注册失败没有在找到正确的APPID」）；消息来源 code 须已在 `ECOLOGY_MESSAGE_TYPE`（否则报「无法找到自定义消息来源,请检查配置」），建好后仿 `ISDEFAULT='n'` 行补 `ECOLOGY_MESSAGE_CONFIG(userid=-1, enable='y', enabletray='y', hasdetail='n', detatilType='1')`。传接口的是对外 `typecode`（未必等于内部 `id`）。发送后先落 `ECOLOGY_MESSAGE_LOG`（`state=0` 待消费），由 OA 消费进程写入 `ECOLOGY_MESSAGE_INFO` 才在消息中心可见——若 LOG 有记录而 INFO 无，需 OA 管理员查消费任务是否存活。依赖 `rsa`（已在 requirements.txt） |
+| 系统设置 | `GET /admin/login?tab=settings`、`POST /admin/change-token` | 修改后台口令：必须已登录且额外校验**旧口令**；新口令 ≥8 位、两次一致。写回 `.env` + 热更新进程内口令 + 轮换 `SECRET_KEY` → 全部旧会话签名失效；错误时复用统一外壳带红条提示（401/400/500） |
+| 大盘数据 | `GET /admin/console/data` | 大盘 JSON（30 秒刷新比对用，非导航地址；登录守卫同页面），含 `services / totals24h / hourly / errors / events` |
+| 大盘片段 | `GET /admin/login?tab=dash&frag=1` | 只返回 `#dashRoot` 内部 HTML（无外壳/无脚本），供 30 秒异步局部替换；守卫同页面，未登录仍给登录卡 |
 
-`GET /admin/logout` 清 session。
+守卫统一走 `auth_admin.is_admin_allowed()`（已登录 或 内网直通且未强制登录）：`GET /admin/login` 未通过时直接渲染登录卡；`/admin/console/data` 等机器接口走 `require_admin()` 302 回 `/admin/login?next=...`（回跳白名单只允许站内 `/admin/*`，防开放重定向）。
 
-> 未配 Token 时后台完全敞开。这是"内网 + 没人知道地址"的假设，别用在公网。
+登录与业务共用**同一个口令** `EXIT_PERMIT_API_TOKEN`，不另建账号体系；校验用 `safe_compare()` 常量时间比较。登录失败限流为进程内滑动窗口（`EXIT_LOGIN_MAX_FAILS` / 窗口 / 锁定时长可调），口径与 `/metrics` 一样为进程内（多 worker 各锁各的，已知取舍）；登录/登出/改密追加写入独立审计文件 `logs/admin_auth.jsonl`，不混业务日志。内网免登默认保留：`EXIT_ADMIN_REQUIRE_LOGIN=0` 时内网 IP 直通、公网须登录；置 `1` 则全员强制登录。
 
-### 6.4 `POST /api/ai-detect` —— 图片取证（独立能力）
+> 未配 Token 时后台完全敞开（登录中心放行）。这是"内网 + 没人知道地址"的假设，别用在公网；正式使用请配非空 `EXIT_PERMIT_API_TOKEN`，并建议配 `EXIT_SECRET_KEY`（否则重启后旧会话全部失效、需重登）。
 
-见 [12.4](#124-ai-detect-是附带能力与单据核验无关)。与单据流程无关。
+### 6.4 健康探活端点 —— `/healthz` 与 `/readyz`
+
+给机器读的探活接口（systemd 对账、宝塔健康检查、负载均衡摘流都用它们），不进后台页面。
+
+| 端点 | 含义 | 查库吗 | 200 条件 |
+|---|---|---|---|
+| `GET /healthz` | **存活**：进程活着 | 否 | 进程能响应即 200，响应含 `version`/`uptime_seconds`/`timestamp`，`status` 为 `ok`/`degraded`（`check_db_config()` 有问题时标 degraded） |
+| `GET /readyz` | **就绪**：最近一轮探针测过且全绿 | 否，只读探针缓存 | `probe` 落盘结果（`logs/health.json`）在 `EXIT_PROBE_INTERVAL_SECONDS` 内且 `all_ok`；无缓存/缓存过期/任一探针红 → 503 `not_ready` |
+
+`/readyz` 的设计要点：
+
+- **只读缓存、永不触发查库**。库真挂时探活请求不该跟着堵在登录超时（默认 5s）上，否则探活本身就成了故障源。
+- **判定 fail-closed**：首次部署还没有任何一轮探针结果时返回 503，运维跑一次 `python probe.py`（或打开 `/admin/login?tab=logs&probe=1` 强制复测）后转绿。若用 cron 每小时跑 `probe.py`，缓存自然保持新鲜。
+- 响应带 `checked_at`、`db_ok`、`apis` 分流程布尔值，负载均衡摘流前能一眼看出是哪个流程挂了，不用再去翻后台页。
+
+健康探针本身见 `probe.py`（跑三个 service 的真实查询函数，判据是接口能不能出数据，不是另写一套 SQL）。
 
 ---
 
@@ -386,7 +423,13 @@ url  = /spa/H5/{dir}/{requestid}.html?e={exp}&s={sig}  # TTL>0
 | `OA_DB_NAME` | `ecology` | | 泛微 OA 主库 |
 | `OA_DB_CHARSET` | `cp936` | | 中文必须 cp936，改 utf8 通常乱码 |
 | `EXIT_PERMIT_API_TOKEN` | 空 | 内网可空 | 非空即开启鉴权；**为空时启动会在 stderr 打警告** |
-| `EXIT_SECRET_KEY` | 空 | 否 | 日志后台 session 签名密钥。空则每次启动随机 → 重启需重新登录后台 |
+| `EXIT_SECRET_KEY` | 空 | 否 | 后台 session 签名密钥（登录中心会话）。空则每次启动随机 → 重启需重新登录后台；改 Token 时轮换它使旧会话失效 |
+| `EXIT_ADMIN_REQUIRE_LOGIN` | `0` | 否 | `1` = 所有来源强制登录后台；默认 `0` = 内网 IP 免登直通、公网须登录 |
+| `EXIT_ADMIN_SESSION_TTL_SECONDS` | `28800` | 否 | 普通登录会话有效期（秒），默认 8 小时 |
+| `EXIT_ADMIN_REMEMBER_DAYS` | `7` | 否 | 「记住我」permanent 会话天数 |
+| `EXIT_LOGIN_MAX_FAILS` | `5` | 否 | 同一 IP 在窗口内登录失败满此次数即锁定 |
+| `EXIT_LOGIN_WINDOW_SECONDS` | `600` | 否 | 登录失败滑窗时长（秒） |
+| `EXIT_LOGIN_LOCK_SECONDS` | `600` | 否 | 登录锁定持续时长（秒） |
 | `EXIT_H5_HMAC_SECRET` | 空 | **必须留空** | 非空则 H5 URL 强制校验 `s` 签名。OA 自行拼路径不带 `s`，填了会导致全部扫码 403 |
 | `EXIT_PAGE_TTL_SECONDS` | `0` | | `0` = 只签名不过期；正数 = 链接有效期（秒），超时 403。仅在密钥非空时生效 |
 | `EXIT_CACHE_TTL_SECONDS` | `86400` | | **页面缓存新鲜度**。同时也是数据新鲜度上限，见第 5 章 |
@@ -400,10 +443,13 @@ url  = /spa/H5/{dir}/{requestid}.html?e={exp}&s={sig}  # TTL>0
 | `LOG_KEEP_COUNT` | `10` | | 轮转文件保留数 |
 | `LOG_LEVEL` | `INFO` | | stderr 日志级别。排障临时设 `DEBUG`，稳定后回 `INFO` |
 | `MAX_CONTENT_LENGTH` | `33554432` | | 单次请求体上限 32MB，环境变量名 `EXIT_MAX_CONTENT_LENGTH`。超出返回 413(JSON) |
-| `AI_DETECT_TOKEN` | **空** | | `/api/ai-detect` 专用 Token，同样走 `X-Api-Token` 头。留空=不校验，启动会警告 |
 | `SPA_ROOT_DIR` | `./data/www/spa` | 否 | 产物根目录，容器化时改这个 |
+| `OA_DB_LOGIN_TIMEOUT` | `5` | | 登录超时（秒）。过大只会拖慢探活与故障定位 |
+| `OA_DB_TIMEOUT` | `10` | | 单条查询超时（秒） |
+| `APP_VERSION` | `1.0.0` | | `/healthz` 与 `/readyz` 暴露的版本号，部署新版时改这里方便核对线上版本 |
+| `EXIT_PROBE_INTERVAL_SECONDS` | `3600` | | 探针结果有效期（秒）。同时决定 `/readyz` 认多旧的缓存（见 6.4） |
 
-**生产至少设这四项**：`OA_DB_PASSWORD`、`EXIT_PERMIT_API_TOKEN`、`AI_DETECT_TOKEN`、`EXIT_PROXY_FIX_COUNT=1`。
+**生产至少设这三项**：`OA_DB_PASSWORD`、`EXIT_PERMIT_API_TOKEN`、`EXIT_PROXY_FIX_COUNT=1`。
 
 > `EXIT_H5_HMAC_SECRET` **不要设**。OA 自行拼 `/spa/H5/{目录}/{单号}.html`，地址不带签名参数，设了就是全站 403。
 
@@ -411,7 +457,7 @@ url  = /spa/H5/{dir}/{requestid}.html?e={exp}&s={sig}  # TTL>0
 
 1. `EXIT_CORS_ORIGINS` 留空 ≠ 无 CORS。它回落成 `http://192.168.70.66`。OA 换了地址而这里没改，浏览器会报 CORS 错，日志里会出现 `CORS 未放行 Origin=http://xxx`，把那串原样填进来即可。
 2. `EXIT_DEV_HOST` 默认 `127.0.0.1`（仅本机）。要给同网段手机调页面，得显式设 `0.0.0.0` —— 此时如果 `EXIT_PERMIT_API_TOKEN` 还是空，等于把未鉴权接口暴露给整个网段。
-3. `AI_DETECT_TOKEN` 与 `EXIT_PERMIT_API_TOKEN` 是**两个独立**开关。只配了前者、忘了后者，识图接口有鉴权但 build 接口没有 —— 启动时两行警告会分别打出来，别只看一行就以为配全了。
+3. `EXIT_PERMIT_API_TOKEN` 留空 = build 接口与后台 `/admin/login` 全部不校验鉴权。启动时 stderr 会打一行警告，内网可接受、公网等于裸奔 —— 这行警告就是用来逼你看见它的，千万别当噪音关掉。
 
 ### 7.1 数据库账号必须是只读账号
 
@@ -612,7 +658,7 @@ rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html
 
 ### 9.5 模板里的禁止项
 
-- **不允许 `{{` 和 `}}`**：那是 f-string 转型遗留的双写大括号，会让 CSS 失效。`selftest.py` 的 `[6b]` 段会拦。（`logger_admin.py::_LOGIN_HTML` 曾因这个原因样式全丢，已修并加了同类检查。）
+- **不允许 `{{` 和 `}}`**：那是 f-string 转型遗留的双写大括号，会让 CSS 失效。`selftest.py` 的 `[6b]` 段会拦。（旧日志页登录常量曾因这个原因样式全丢，已修并加了同类检查。）
 - **service 里不允许出现 `<style>`**：`[6b]` 段检查。
 
 ---
@@ -635,11 +681,11 @@ rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html
 | 数据库密码 | 仅环境变量/.env，不入仓 | `.gitignore` 排除 `.env` |
 | 响应头 | `X-Content-Type-Options: nosniff` | |
 | 错误信息 | 500 只回类型名 | 栈进 logger，不外泄表名/路径 |
-| SSRF | 单据接口无 URL 入参 | 只有 `ai-detect` 会主动外连，且目标固定为 Sightengine |
+| SSRF | 单据接口无 URL 入参、无主动外连 | 出站请求只有 SQL Server 连接（目标由 `.env` 配置），不接受用户提供的地址 |
 
 **已知的薄弱点，如实记录**：
 
-- `/admin/logs` 与 build 接口共用同一个 Token。能看日志的人也能生成单据页。
+- 后台 `/admin/login` 与 build 接口共用同一个 Token。能看日志的人也能生成单据页。
 - Token 走 HTTP 明文头。内网可接受；跨网段建议套 HTTPS。
 - H5 链接无签名（`EXIT_H5_HMAC_SECRET` 被故意留空，因为 OA 自行拼路径）。任何拿到 URL 的人都能查看该单据（含客户名称、合同号），且可把链接转发给别人。单号是连续整数，但遍历需要知道确切路径形状。要收紧只有一条路：OA 改为原样存储 build 接口返回的 `url`，然后填密钥。
 - session cookie 是 `HttpOnly` + `SameSite=Lax`，但没有 `Secure` 标志。HTTPS 部署时应补。
@@ -654,7 +700,7 @@ rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html
 pip install -r requirements.txt
 cp .env.example .env          # 填 OA_DB_PASSWORD
 python db_check.py            # 配置 / 端口 / 认证 / 目标库四步逐项验证
-python selftest.py            # 102 项逻辑自检，不连库
+python selftest.py            # 196 项逻辑自检，不连库（签名/缓存/取参/模板注入/CORS/错误码/健康端点）
 python app.py                 # 默认 127.0.0.1:5000（仅本机）；要让同网段手机访问才设 EXIT_DEV_HOST=0.0.0.0
 ```
 
@@ -673,14 +719,14 @@ venv/bin/gunicorn --bind 127.0.0.1:5000 --workers 2 --timeout 30 app:app
 
 - 位置：`logs/api_access.jsonl`，一行一个 JSON，UTF-8，中文不转义。
 - 轮转：超 `LOG_MAX_BYTES`（默认 20MB）改名为 `api_access_{ts}.jsonl`，只留最近 `LOG_KEEP_COUNT`（默认 10）个。
-- 查看：`/admin/logs`（带筛选与统计），或直接 `grep`。
-- 只读文件尾部：`/admin/logs` 用 `deque(maxlen=limit*4)` 扫尾部再倒序，看不到很久以前的记录 —— 历史请直接 grep。
+- 查看：`/admin/login?tab=logs`（带筛选与统计），或直接 `grep`。
+- 只读文件尾部：日志页签用 `deque(maxlen=limit*4)` 扫尾部再倒序，看不到很久以前的记录 —— 历史请直接 grep。
 
 **两套日志分工**（排障时别只看一边）：
 
 | 输出 | 内容 | 谁消费 |
 |---|---|---|
-| `logs/api_access.jsonl` | 业务事件：谁在什么时候调了哪个单号、结果如何、耗时多少 | `/admin/logs` 页面、grep 溯源 |
+| `logs/api_access.jsonl` | 业务事件：谁在什么时候调了哪个单号、结果如何、耗时多少 | `/admin/login?tab=logs` 页面、grep 溯源 |
 | stderr（gunicorn/systemd 收走） | 异常堆栈、SQL 失败、CORS 未放行、启动警告 | `journalctl -u oa-flask`、`tail log/*.err` |
 
 stderr 用的是统一格式 `%(asctime)s %(levelname)-7s %(name)s - %(message)s`，形如：
@@ -720,7 +766,7 @@ stderr 用的是统一格式 `%(asctime)s %(levelname)-7s %(name)s - %(message)s
 
 1. 响应体 `{"code":503,"stage":"724.main","msg":"..."}` —— OA 侧日志直接能看
 2. `api_access.jsonl` 的 `error_stage` 字段 —— `grep -o '"error_stage":"[^"]*"' logs/api_access.jsonl | sort | uniq -c` 一眼看出哪一步最容易挂
-3. `/admin/logs` 页面的「说明与异常」列，`stage` 标红显示
+3. 日志页签（`/admin/login?tab=logs`）的「说明与异常」列，`stage` 标红显示
 
 ### 11.5 排障表
 
@@ -740,7 +786,7 @@ stderr 用的是统一格式 `%(asctime)s %(levelname)-7s %(name)s - %(message)s
 | 中文乱码 | `OA_DB_CHARSET` 必须 `cp936` |
 | 日志 IP 全是 127.0.0.1 | `EXIT_PROXY_FIX_COUNT` 没设成 1 |
 | 浏览器报 CORS 错 | 日志里找 `CORS 未放行 Origin=...`，原样填进 `EXIT_CORS_ORIGINS` 后重启 |
-| 后台登录页样式全丢 | 已修（`logger_admin.py` 的 `{{ }}`）。如再出现，检查是否有人把 `_LOGIN_HTML` 改成 f-string |
+| 后台登录页样式全丢 | 已修（旧日志页的 `{{ }}`）。如再出现，检查 `console_admin._CSS` 是否被误写成双大括号 |
 | 页面显示「—」而数据是 0 | 有人用了 `str(v or "").strip()`，改回 `text(v)` |
 
 ### 11.6 应急操作
@@ -762,7 +808,7 @@ bash reload.sh
 ### 11.7 上线前自检
 
 ```bash
-python selftest.py                    # 期望：全部通过（102 项）
+python selftest.py                    # 期望：全部通过（196 项）
 
 # 真实单号生成
 curl -s -X POST http://127.0.0.1:5000/api/exit-permit/build-by-req \
@@ -779,7 +825,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
   http://127.0.0.1:5000/api/exit-permit/build-by-req -d '{"requestid":"1"}'
 
 # 幂等：连打两次，第二次 action 应为 read_existing
-# 蓝图在浏览器打开 /admin/logs（配了 Token 会先要求登录），确认能看到上面几条
+# 蓝图在浏览器打开 /admin/login?tab=logs（配了 Token 会先要求登录），确认能看到上面几条
 ```
 
 ---
@@ -806,13 +852,9 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 
 附件是 fileid 列表，页面无法直接展示 —— OA 的附件要经过鉴权的下载接口才能取。需要另做一个下载代理，目前没做。页面上不显示附件，不等于单据没有附件。
 
-### 12.4 `ai-detect` 是附带能力，与单据核验无关
+### 12.4 已下线能力：`/api/ai-detect`
 
-`routes/ai_probe_api.py` + `services/ai_probe.py` 提供 `POST /api/ai-detect`：对上传图片做 AI 生成痕迹取证（C2PA 签名、GB 45438-2025 AIGC 元数据、生成器残留参数、可选 Sightengine 软证据），三态结论 `AI_CONFIRMED` / `AI_SUSPECTED` / `NO_AI_EVIDENCE`。
-
-- 鉴权只认 `AI_DETECT_TOKEN` 环境变量，**与 `EXIT_PERMIT_API_TOKEN` 完全独立**。
-- 唯一的外部出网是 Sightengine（`SIGHTENGINE_API_USER` / `SIGHTENGINE_API_SECRET`，不配则跳过该探针）。
-- 它和出入厂业务没有任何调用关系。不需要就删掉 `routes/ai_probe_api.py`、`services/ai_probe.py`，并注释掉 `app.py` 里那两行 import + 注册。
+早期试验的 AI 图片取证接口（C2PA / GB 45438-2025 元数据取证）已下线，代码（`routes/ai_probe_api.py`、`services/ai_probe.py`）与注册（`app.py`）一并删除。本服务只做单据核验一件事——这条写在限制里，是为了防止后来有人在文档里又把它当成「附带能力」复活。
 
 ### 12.5 其他
 
@@ -821,6 +863,6 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST \
 | 指纹是 MD5 | 仅变更检测，非安全用途，无需升级 |
 | 无锁并发 | 同一单据并发会多查几次库，`os.replace` 保证最终一致 |
 | 无队列、无重试 | build 失败就是失败，由 OA 侧决定是否重试 |
-| `/admin/logs` 只见最近 200 条 | `deque(maxlen=limit*4)` 只扫文件尾部，历史请 grep jsonl |
+| 日志页签只见最近 200 条 | `deque(maxlen=limit*4)` 只扫文件尾部，历史请 grep jsonl |
 | 产物无自动清理 | `data/www/spa/` 会累积历史单页（单页约 12–17KB，10 万张约 1.5GB）。按业务量定期归档 |
 | 加第四个单据 | 补一个 `templates/xxx.html`（含数据岛占位）+ 一个 `services/xxx.py`（照抄 724，改表名与字段）+ 路由里加 5 行。不要试图抽象成配置驱动的通用引擎 —— 三个流程的字段差异已经证明，硬抽象比复制更难改 |

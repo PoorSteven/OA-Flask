@@ -16,7 +16,7 @@
 pip install -r requirements.txt
 cp .env.example .env                    # 必须填 OA_DB_PASSWORD，否则启动即退出
 python db_check.py                      # 先验配置/网络/认证，全 OK 再启动
-python selftest.py                      # 逻辑自检，102 项，不连库
+python selftest.py                      # 逻辑自检，196 项，不连库
 python app.py                           # 默认只绑 127.0.0.1:5000
 ```
 
@@ -35,8 +35,11 @@ python app.py                           # 默认只绑 127.0.0.1:5000
 | 413 | 请求体超 32MB 上限 | 正常单据请求只有几百字节，多半是误传了附件 |
 | 503 | 数据库故障，响应体带 `stage` | `connect`=连不上；`724.main`=某步 SQL 失败；`flow.*`=流程表。**可重试** |
 | 500 | 渲染/模板/代码 | 看 stderr 堆栈 |
+| 503（就绪探针） | `/readyz`：最近一轮探针未全绿或缓存已过期 | 跑 `python probe.py` 或打开 `/admin/login?tab=logs&probe=1` 强制复测 |
 
-`stage` 也会写进 `logs/api_access.jsonl` 的 `error_stage` 字段，`/admin/logs` 页面标红显示。详见 `MANUAL.md` 11.4。
+**健康探活**：`GET /healthz` = 进程存活（不碰数据库，含 version/uptime）；`GET /readyz` = 只读探针缓存判定就绪（缓存超过一个探针周期作废，fail-closed），供 systemd/宝塔/负载均衡使用。
+
+`stage` 也会写进 `logs/api_access.jsonl` 的 `error_stage` 字段，日志页签（`/admin/login?tab=logs`）标红显示。详见 `MANUAL.md` 11.4。
 
 ## 文档导航
 
@@ -49,14 +52,17 @@ python app.py                           # 默认只绑 127.0.0.1:5000
 ## 目录速览
 
 ```
-app.py              应用装配：蓝图注册、CORS、ProxyFix、启动前配置检查
-config.py           所有配置的唯一来源（只读环境变量）
+app.py              应用工厂 create_app()：蓝图注册、CORS、ProxyFix、请求追踪、/healthz 与 /readyz、统一 JSON 错误；模块级 app 兼容 gunicorn 的 app:app
+config.py           所有配置的唯一来源（只读环境变量，_env_int 安全解析）
 db.py               SQL Server 连接 + 4 个字段解析器 + 流转日志
-logger_admin.py     jsonl 访问日志 + /admin/logs 运维后台
-routes/             permit_api（业务接口）、ai_probe_api（图片取证，独立）
+logger_admin.py     jsonl 访问日志读写与聚合（含 trace_id）
+console_admin.py    统一运维后台 /admin/login：登录卡 + 图形化大盘/服务目录/日志审计/系统设置
+auth_admin.py       后台登录校验、会话、限流、改密、审计
+probe.py            健康探针：数据库 + 三个流程跑真实查询函数，结果落盘 logs/health.json
+routes/             permit_api（业务接口，三个 build 共用 handle_build_route）
 services/           common（缓存/签名/模板注入）+ 三个流程各一个查询文件
 templates/          三个 H5 版式（HTML 全在这里，service 里没有 HTML）
-selftest.py         102 项逻辑自检
+selftest.py         196 项逻辑自检（签名/缓存/取参/模板注入/CORS/错误码/健康端点/追踪）
 ```
 
 ## 常用脚本
@@ -90,7 +96,8 @@ rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html
 - 数据库密码、API Token、HMAC 密钥**只走环境变量**，仓库内无真实值。
 - 数据库账号是**只读账号**，只有 15 张表的 `SELECT`。新增流程必须同步补授权。
 - `.env` / `logs/` / `data/` 已在 `.gitignore` 排除。
-- 鉴权留空时启动会在 stderr 打警告 —— 内网可接受，但不能是"没人知道没开"。`EXIT_PERMIT_API_TOKEN` 与 `AI_DETECT_TOKEN` 各自独立警告。
+- 鉴权留空时启动会在 stderr 打警告 —— 内网可接受，但不能是"没人知道没开"。`EXIT_PERMIT_API_TOKEN` 留空即全站裸奔。
+- 每个请求自动带 `X-Request-Id`（调用方给且合规就原样用，否则服务端生成），响应头回写，`logs/api_access.jsonl` 的 `trace_id` 字段与之对应，后台页时间列下方是可复制的 trace_id。
 - Token 比较走 `safe_compare`（UTF-8 字节 + 常量时间）。直接用 `hmac.compare_digest` 时，一个中文 Token 头就会抛 `TypeError` 刷 500。
 - `requestid` 在进 SQL 之前先过白名单（纯数字 / ≤18 位 / ≤ int 上限），再由 `int()` 转换。
 - 请求体上限 32MB（`EXIT_MAX_CONTENT_LENGTH`）。不加这行，`get_data()` 会把整个 body 读进内存，一个超大 POST 就能吃光 worker。

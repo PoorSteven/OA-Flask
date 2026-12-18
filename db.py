@@ -99,7 +99,12 @@ LOGTYPE_TEXT = {
 
 
 def get_db_connection():
-    """建连。连不上时抛 DbError，stage 固定为 connect，便于和"查表失败"区分开。"""
+    """建连。连不上时抛 DbError，stage 固定为 connect，便于和"查表失败"区分开。
+
+    ⚠ 中文不要走 SQL LIKE：charset=cp936 时 `WHERE name LIKE '%消息%'`（带不带 N 前缀、
+    参数化与否）在 SQL Server 侧恒返回 0 行，字面量 `SELECT N'消息'` 却正常。
+    中文检索一律 `SELECT <列> FROM <表>` 取回后在 Python 侧 `"消息" in v` 过滤。
+    """
     try:
         return pymssql.connect(
             server=SQLSERVER_CONFIG["server"],
@@ -108,8 +113,9 @@ def get_db_connection():
             password=SQLSERVER_CONFIG["password"],
             database=SQLSERVER_CONFIG["database"],
             charset=SQLSERVER_CONFIG["charset"],
-            login_timeout=5,
-            timeout=10,
+            # 超时走 config 的 OA_DB_LOGIN_TIMEOUT / OA_DB_TIMEOUT（.get 兜底旧配置，保证兼容）
+            login_timeout=int(SQLSERVER_CONFIG.get("login_timeout") or 5),
+            timeout=int(SQLSERVER_CONFIG.get("timeout") or 10),
         )
     except Exception as e:
         logger.error(

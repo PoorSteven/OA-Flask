@@ -213,7 +213,7 @@ venv/bin/python db_check.py
 ### 三个必须想清楚的配置
 
 **① `EXIT_PERMIT_API_TOKEN` 留空 = 谁都能调。**
-任何能访问到 5000 端口（或经 Nginx 访问到域名）的人都能生成任意单据页，也能看 `/admin/logs`。留空时启动会在 stderr 打一行警告，看到那行就当它是个待办。
+任何能访问到 5000 端口（或经 Nginx 访问到域名）的人都能生成任意单据页，也能看后台 `/admin/login`。留空时启动会在 stderr 打一行警告，看到那行就当它是个待办。
 
 **② `EXIT_H5_HMAC_SECRET` 必须留空，填了全站扫码 403。**
 OA 生成二维码时是自己在表单里拼 `/spa/H5/{exit|temp-exit|internal-exit}/{单号}.html`，拼出来的地址不带 `?s=`；而签名校验一旦开启就是强制的，没带 `s` 一律 403。
@@ -351,7 +351,7 @@ curl -I https://你的域名/spa/H5/exit/354583.html
 运维入口：
 
 - 访问日志：`logs/api_access.jsonl`（含 `error_stage` 字段）
-- 日志后台：`https://域名/admin/logs`（配了 Token 会先要求登录，`stage` 标红显示）
+- 日志后台：`https://域名/admin/login`（配了 Token 会先要求登录：大盘 / 服务目录 / 日志审计 / 系统设置都在这个地址内切页签，`stage` 标红显示）
 - gunicorn 报错：`logs/gunicorn_error.log`
 
 `stage` 是排障的主要抓手 —— 它直接指出失败在哪一步查询，不用从头读代码：
@@ -383,7 +383,7 @@ grep -o '"error_stage":"[^"]*"' logs/api_access.jsonl | sort | uniq -c | sort -r
 | 扫码 404 | OA 表单字段里存的 url 与 `EXIT_PUBLIC_BASE_URL` 不匹配，或单页被清理。接口返回时页面必然已落盘，不存在"还没生成" |
 | 页面一直不更新 | 正常缓存行为。删 `data/www/spa/H5/<类型>/<单号>.html`，或调小 `EXIT_CACHE_TTL_SECONDS` |
 | 中文乱码 | `OA_DB_CHARSET=cp936`；若是 utf8 库才改 `utf8` |
-| 后台登录页样式全丢 | 已修（`logger_admin.py::_LOGIN_HTML` 的 `{{ }}` 转义）。复现则检查是否被改成 f-string |
+| 后台页面样式全丢 | 已修（旧登录常量的 `{{ }}` 转义问题）。复现则检查 `console_admin._CSS` 是否被写成双大括号 |
 | 502 Bad Gateway | gunicorn 没起。`systemctl status oa-permit-api` 或 `journalctl -u oa-permit-api -n 50` |
 
 现场一次性诊断（不用上传任何东西）：
@@ -428,7 +428,7 @@ bash reload.sh          # 重启并自证 CORS 与鉴权是否真的生效
 ## 健康探针（db + 三个 API）
 
 `probe.py` 检查数据库连接和三个 build 接口（跑的是真实查询函数，所以 OA 升级
-改了字段名也能发现），结果写到 `logs/health.json`，日志后台 `/admin/logs` 顶部
+改了字段名也能发现），结果写到 `logs/health.json`，日志页签 `/admin/login?tab=logs` 顶部
 以色块展示：绿=正常、黄=慢（≥3s）、红=异常（带错误码和处置建议、出错阶段）。
 
 **两种刷新方式，二选一或都用：**

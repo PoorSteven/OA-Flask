@@ -3,7 +3,9 @@ import hmac
 import json
 import os
 import re
+import threading
 import time
+import uuid
 
 from config import H5_HMAC_SECRET, H5_PAGE_TTL_SECONDS, CACHE_TTL_SECONDS, PUBLIC_BASE_URL
 
@@ -146,9 +148,28 @@ def verify_page_token(req_id: str, exp: str, sig: str) -> tuple:
 
 # ---------------- 页面生成与缓存 ----------------
 
+# 按文件路径的生成锁：同一张单被 OA 连环重试/双击触发时，只让一个请求查库+写盘，
+# 其余在锁上等一下再走缓存读——避免 4 个 worker 各查一次库、各写一遍 tmp 文件。
+_path_locks = {}
+_path_locks_guard = threading.Lock()
+
+
+def _lock_for(file_path: str) -> threading.Lock:
+    with _path_locks_guard:
+        lk = _path_locks.get(file_path)
+        if lk is None:
+            lk = threading.Lock()
+            _path_locks[file_path] = lk
+        return lk
+
+
 def _atomic_write(file_path: str, html_str: str) -> None:
-    """tmp + os.replace：避免并发/异常时门卫扫到半截 HTML。"""
-    tmp = f"{file_path}.{os.getpid()}.tmp"
+    """tmp + os.replace：避免并发/异常时门卫扫到半截 HTML。
+
+    tmp 名带 uuid4 后缀：多进程同 pid 极不可能，但多线程同进程同 pid 是常态，
+    旧命名（只拼 pid）在同进程并发写同一文件时会互相覆盖 tmp。
+    """
+    tmp = f"{file_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(html_str)
         f.flush()
@@ -169,6 +190,16 @@ def generate_or_read_page(req_id: str, output_dir: str, url_prefix: str, query_f
     file_path = os.path.join(output_dir, f"{req_id}.html")
     display_file = format_display_path(file_path)
     page_url = make_page_url(url_prefix, req_id)
+
+    # 并发合并：同一文件的生成串行化。锁只是进程内（gunicorn 多 worker 之间不互斥），
+    # 但 OA 的连环重试多半落在同一 worker 上重复打，这里先收掉最常见的那部分；
+    # 跨进程的原子性靠 _atomic_write 的 tmp+replace 保证（读者永远读到完整文件）。
+    with _lock_for(file_path):
+        return _generate_or_read_page_locked(req_id, file_path, display_file, page_url, url_prefix, query_fn, render_fn)
+
+
+def _generate_or_read_page_locked(req_id, file_path, display_file, page_url, url_prefix, query_fn, render_fn) -> dict:
+    """generate_or_read_page 的锁内实现，单独拆出是为了让外层只管拿锁。"""
 
     file_exists = os.path.isfile(file_path)
 

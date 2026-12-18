@@ -1,0 +1,16 @@
+.git
+.github
+.workbuddy
+.env
+__pycache__/
+*.pyc
+*.pyo
+logs/
+data/
+*.log
+gunicorn.pid
+fix_*.sh
+fix_*.bat
+venv/
+.pytest_cache/
+selftest.py
