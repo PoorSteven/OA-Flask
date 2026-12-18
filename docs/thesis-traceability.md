@@ -18,7 +18,7 @@
 | R8 | 进程存活与就绪可被机器探活 | `/healthz` 不碰 DB；`/readyz` 只读探针缓存 fail-closed | `app.py::healthz/readyz`；`probe.py::run_checks/load_cached` | selftest [12] 两端点状态码断言 |
 | R9 | 数据库不可用时探针变红且能直接处置 | 探针跑真实查询函数（非另写 SQL）+ 错误码/阶段展开 | `probe.py::check_flow`；`console_admin.py::_render_logs` 探针面板 | `/admin/login?tab=logs` 面板 + `python probe.py` CLI 退出码 |
 | R10 | 配置错误启动即暴露，不带病运行 | import 期自检 fail-fast；env_int 非法值回落默认不崩 import | `config.py::check_db_config/_env_int`；`app.py::_preflight_or_exit` | `python db_check.py`；缺密码时启动退出码 |
-| R11 | 密钥/密码零硬编码，只读账号最小权限 | 全部走环境变量；DB 只 SELECT 15 张表 | `config.py`；`MANUAL.md` 7.1 建号 SQL | `.env.example` 对照；`git log` 无真实密钥 |
+| R11 | 密钥/密码零硬编码，只读账号最小权限 | 全部走环境变量；DB 只 SELECT 17 张表 | `config.py`；`MANUAL.md` 7.1 建号 SQL | `.env.example` 对照；`git log` 无真实密钥 |
 | R12 | 防浏览器侧攻击面（MIME 嗅探、iframe 套壳、Referer 外泄） | 安全响应头三件套 + CORS 主机名白名单 | `app.py::add_cors_headers`、`_allowed_origin` | selftest [12] 安全头断言；[13] CORS 三入口 |
 
 ## 部署与运维章节素材（对应论文第 6 章）

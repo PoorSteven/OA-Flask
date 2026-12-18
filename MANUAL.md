@@ -705,7 +705,7 @@ rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html
 pip install -r requirements.txt
 cp .env.example .env          # 填 OA_DB_PASSWORD
 python db_check.py            # 配置 / 端口 / 认证 / 目标库四步逐项验证
-python selftest.py            # 196 项逻辑自检，不连库（签名/缓存/取参/模板注入/CORS/错误码/健康端点）
+python selftest.py            # 562 项逻辑自检，不连库（签名/缓存/取参/模板注入/CORS/错误码/健康端点）
 python app.py                 # 默认 127.0.0.1:5000（仅本机）；要让同网段手机访问才设 EXIT_DEV_HOST=0.0.0.0
 ```
 
@@ -813,7 +813,7 @@ bash reload.sh
 ### 11.7 上线前自检
 
 ```bash
-python selftest.py                    # 期望：全部通过（196 项）
+python selftest.py                    # 期望：全部通过（562 项）
 
 # 真实单号生成
 curl -s -X POST http://127.0.0.1:5000/api/exit-permit/build-by-req \
