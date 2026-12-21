@@ -1426,12 +1426,12 @@ try:
     _rl10 = _c10.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"}, follow_redirects=False)
     check("R-10 测试会话登录成功", _rl10.status_code == 302, _rl10.status_code)
 
-    # 页面：每行带「试跑」按钮（POST /admin/services/try_run）
+    # 页面：服务目录不再暴露「试跑」按钮，仅保留日志入口；试跑接口保留为 JSON API
     _r = _c10.get("/admin/login?tab=services")
     _h10 = _r.get_data(as_text=True)
-    check("R-10 服务目录每行有试跑按钮与隐藏 tag",
-          _r.status_code == 200 and _h10.count("action='/admin/services/try_run'") == len(_orig_flows10)
-          and _h10.count("class='mini'") >= len(_orig_flows10) and "name='tag'" in _h10, _h10.count("try_run"))
+    check("R-10 服务目录无试跑按钮，每行保留查看该接口日志",
+          _r.status_code == 200 and "action='/admin/services/try_run'" not in _h10
+          and _h10.count("查看该接口日志") >= len(_orig_flows10), _h10.count("try_run"))
 
     # 成功：内存渲染不落盘
     _before_dirs = {f.tag: sorted(os.listdir(f.output_dir)) for f in _orig_flows10 if os.path.isdir(f.output_dir)}

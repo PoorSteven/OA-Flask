@@ -1257,10 +1257,7 @@ def _render_services(data: dict, try_res: dict | None = None) -> str:
             f"<td><code>{escape(s['route'])}</code></td>"
             f"<td><code>{escape(s['dir_name'])}</code><br><span class='muted'>{escape(s['url_prefix'])}</span></td>"
             f"<td><code>{escape(s['output_dir'])}</code></td>"
-            f"<td><a href='/admin/login?tab=logs&path={escape(s['route'])}'>查看该接口日志</a>"
-            f" <form method='post' action='/admin/services/try_run' style='display:inline;margin:0'>"
-            f"<input type='hidden' name='tag' value='{escape(s['tag'])}' />"
-            f"<button type='submit' class='mini' title='真实只读查询 + 内存渲染，不写缓存'>试跑</button></form></td></tr>"
+            f"<td><a href='/admin/login?tab=logs&path={escape(s['route'])}'>查看该接口日志</a></td></tr>"
         )
     body_rows = "\n".join(rows) if rows else "<tr><td colspan='6' class='empty'>注册表为空</td></tr>"
     body = f"""

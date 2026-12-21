@@ -239,7 +239,7 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 - 验收：selftest `[22]` 16 条断言（version.json 缺失/坏 JSON/合法读取、优先级、record_deploy 追加、read_deploy_log 倒序/limit/缺文件、页脚与设置页展示、空态、CLI 入口）。
 
 ### R-10 服务目录「试跑一次」（已完成）
-- 服务目录页每行增加「试跑」按钮（`POST /admin/services/try_run`，表单字段 `tag`、可选 `requestid`）：走该流程真实 `query_fn` 做一次只读查库 + `render_fn` 内存渲染（不写缓存页、不落盘），返回 ok/tag/name/requestid/ms/query_ms/render_ms/html_len/items/stage/error_code/hint/detail。
+- 试跑接口 `POST /admin/services/try_run`（表单字段 `tag`、可选 `requestid`；服务目录页已不展示按钮，仅保留「查看该接口日志」入口）：走该流程真实 `query_fn` 做一次只读查库 + `render_fn` 内存渲染（不写缓存页、不落盘），返回 ok/tag/name/requestid/ms/query_ms/render_ms/html_len/items/stage/error_code/hint/detail。
 - 不传 `requestid` 时自动取该流程主表最新一单（`SELECT TOP 1 requestId FROM <table> ORDER BY requestId DESC`）做样例；表可读但无单据时 `stage=sample` 不抛错。
 - 失败分级 `stage`：`tag`（未知流程）/ `requestid`（非 1~18 位纯数字）/ `probe`（读主表失败）/ `sample`（无单据）/ `query`（单据不存在或查询异常，DbError 时用其阶段名如 `724.main`）/ `render`（模板或渲染异常）；带 `error_code`（SQL Server 错误码）与 `hint`（处置建议，复用 `db_check.ERROR_HINTS`）。
 - 页面 POST 返回服务目录页并顶部显示成功/失败横幅（耗时拆查询/渲染）；`Accept: application/json` 返回结构化 JSON（成功 200 / 失败 400，未登录 401）。写审计 `logs/admin_ops.jsonl`：`try_run` / `try_run_failed` / `try_run_denied`，系统设置页「近期运维操作」展示。
