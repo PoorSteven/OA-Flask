@@ -550,9 +550,9 @@ def _flow_stats_24h() -> dict:
     }
 
 
-def _history_summary() -> dict:
-    """R-03：近 10 轮可用率、当前连续失败、最近恢复时间；无历史时不抛。"""
-    rows = read_history(10)
+def _history_summary(limit: int = 10) -> dict:
+    """R-03：近 N 轮可用率（默认 10）、当前连续失败、最近恢复时间；无历史时不抛。"""
+    rows = read_history(max(1, int(limit)))
     rounds = len(rows)
     rate = round(sum(1 for r in rows if r.get("all_ok")) * 100.0 / rounds, 1) if rounds else None
     fail_streak, last_recover = 0, ""
@@ -1923,7 +1923,8 @@ def admin_alerts_config_export():
     return _alert_config_xlsx()
 
 
-_ALERT_SUBTABS = (("alerts", "告警记录"), ("patrol", "巡检配置"), ("templates", "消息模板"), ("config", "告警配置"))
+_ALERT_SUBTABS = (("alerts", "告警记录"), ("patrol", "巡检配置"), ("history", "巡检历史"),
+                  ("templates", "消息模板"), ("config", "告警配置"))
 
 
 def _alerts_subtabs(sub: str) -> str:
@@ -1976,6 +1977,129 @@ def _svc_readonly_info(key: str) -> str:
         res = "当前探针结果：暂无（尚未检测）"
     rows.append(("当前结果", res))
     return "".join(f'<div class="readonly"><b>{escape(k)}：</b>{v}</div>' for k, v in rows)
+
+
+_HIST_LIMITS = (10, 20, 50)
+_HIST_LIMIT_DEFAULT = 20
+
+def _history_rows(limit: int) -> list:
+    """读最近 limit 轮探针历史（旧→新），原样返回；异常时返回 []。"""
+    try:
+        return read_history(limit)
+    except Exception:
+        return []
+
+def _history_tags(rows: list) -> list:
+    """从历史行里收集服务 tag（保持出现顺序，db 单独成列不在此列）。"""
+    seen = []
+    for r in rows:
+        for a in (r.get("apis") or []):
+            t = str((a or {}).get("tag") or "")
+            if t and t not in seen:
+                seen.append(t)
+    return seen
+
+def _history_cell(a: dict | None) -> str:
+    """单个服务的历史单元格：正常/失败/已停用 + 耗时/错误码。"""
+    if not isinstance(a, dict):
+        return '<span class="muted">—</span>'
+    if a.get("disabled"):
+        return '<span class="muted">已停用</span>'
+    ms = a.get("ms")
+    ms_txt = f"{escape(str(ms))} ms" if ms is not None else ""
+    if a.get("ok"):
+        return f'<span class="ok">正常</span>' + (f' <span class="muted">{ms_txt}</span>' if ms_txt else "")
+    code = a.get("code")
+    code_txt = f' <span class="bad">{escape(str(code))}</span>' if code not in (None, "") else ""
+    return f'<span class="bad">失败</span>{code_txt}' + (f' <span class="muted">{ms_txt}</span>' if ms_txt else "")
+
+def _history_csv(rows: list) -> Response:
+    """巡检历史导出 CSV（带 BOM；列为 时间/结果/数据库/各服务 正常与耗时错误码）。"""
+    tags = _history_tags(rows)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    head = ["时间", "整体结果", "数据库"] + [f"服务 {t}" for t in tags]
+    w.writerow(head)
+    for r in rows:
+        by_tag = {str((a or {}).get("tag") or ""): (a or {}) for a in (r.get("apis") or [])}
+        db_ok = "正常" if r.get("db_ok") else "失败"
+        line = [_csv_safe(r.get("ts")), "正常" if r.get("all_ok") else "失败", db_ok]
+        for t in tags:
+            a = by_tag.get(t) or {}
+            if not a:
+                line.append("—")
+            elif a.get("disabled"):
+                line.append("已停用")
+            elif a.get("ok"):
+                line.append(f'正常 {a.get("ms") if a.get("ms") is not None else "-"}ms')
+            else:
+                code = a.get("code")
+                line.append(f'失败 码{code if code not in (None, "") else "-"} {a.get("ms") if a.get("ms") is not None else "-"}ms')
+        w.writerow(line)
+    fn = f"probe_history_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+def _render_history(args=None) -> str:
+    """P1-2 巡检历史表：近 N 轮探针历史（时间、每服务 ok/ms/错误码、DB、整体结果）+ 导出 CSV。"""
+    args = args or {}
+    try:
+        limit = int(args.get("limit") or _HIST_LIMIT_DEFAULT)
+    except (TypeError, ValueError):
+        limit = _HIST_LIMIT_DEFAULT
+    limit = min(max(limit, 1), 2000)
+    if limit not in _HIST_LIMITS:
+        limit = _HIST_LIMIT_DEFAULT
+    rows = _history_rows(limit)
+    tags = _history_tags(rows)
+    try:
+        import console_config as _cc
+        _disp = {k: (v or {}).get("display_name") for k, v in (_cc.load_config().get("services") or {}).items()}
+    except Exception:
+        _disp = {}
+
+    hs = _history_summary(limit)
+    rate_txt = f'{hs["rate"]}%' if hs.get("rate") is not None else "—"
+    summary = (
+        f'<p class="hint" style="margin:0 0 12px">近 {hs.get("rounds", 0)} 轮可用率 <b>{escape(rate_txt)}</b> · '
+        f'当前最大连续失败 <b>{hs.get("fail_streak", 0)}</b> 次 · 最近恢复 '
+        f'{escape(str(hs.get("last_recover") or "—"))} · 数据源 <code>logs/probe_history.jsonl</code>（每轮探针追加，滚动保留最近 2000 行）</p>'
+    )
+    lim_links = " ".join(
+        f'<a class="mini{" on" if n == limit else ""}" href="/admin/login?tab=alerts&sub=history&limit={n}">近 {n} 轮</a>'
+        for n in _HIST_LIMITS
+    )
+    head_cells = "".join(f'<th>服务 {escape(str(_disp.get(t) or t))}<br><span class="muted">#{escape(t)}</span></th>' for t in tags)
+    if rows:
+        body_rows = []
+        for r in rows:
+            by_tag = {str((a or {}).get("tag") or ""): (a or {}) for a in (r.get("apis") or [])}
+            cells = "".join(f'<td>{_history_cell(by_tag.get(t))}</td>' for t in tags)
+            all_ok = r.get("all_ok")
+            db_ok = r.get("db_ok")
+            body_rows.append(
+                f'<tr><td><code>{escape(str(r.get("ts") or "—"))}</code></td>'
+                f'<td>{"<span class=ok>正常</span>" if all_ok else "<span class=bad>异常</span>"}</td>'
+                f'<td>{"<span class=ok>正常</span>" if db_ok else "<span class=bad>失败</span>"}</td>'
+                f'{cells}</tr>'
+            )
+        body_rows = "\n".join(body_rows)
+    else:
+        body_rows = f'<tr><td colspan="{3 + max(len(tags), 1)}" class="empty">暂无历史（探针尚未跑过或历史文件不存在）</td></tr>'
+    table = f"""
+<div class="tbl-wrap" style="margin-top:0"><table>
+<thead><tr><th>时间</th><th>整体结果</th><th>数据库</th>{head_cells}</tr></thead>
+<tbody>{body_rows}</tbody></table></div>"""
+    body = f"""
+{_alerts_subtabs("history")}
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+  {lim_links}
+  <span style="flex:1"></span>
+  <a class="mini" href="/admin/alerts/history/export?limit={limit}">导出 CSV（近 {limit} 轮）</a>
+</div>
+{summary}
+{table}"""
+    return _shell_html("alerts", body)
 
 
 def _render_patrol(msg: str = "", msg_kind: str = "err") -> str:
@@ -2331,6 +2455,8 @@ def _render_login_or_shell(data: dict) -> str:
         kind = "ok" if request.args.get("kind") == "ok" else "err"
         if sub == "patrol":
             return _render_patrol(msg, kind)
+        if sub == "history":
+            return _render_history(request.args)
         if sub == "templates":
             return _render_templates(msg, kind)
         return _render_alerts()
@@ -2576,6 +2702,20 @@ def admin_patrol_export():
     fn = f"console_config_{time.strftime('%Y%m%d_%H%M%S')}.json"
     return Response(_cc.export_config(), mimetype="application/json; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+@console_bp.route("/admin/alerts/history/export", methods=["GET"])
+def admin_history_export():
+    """P1-2 巡检历史导出 CSV（只读 probe_history.jsonl，不落盘），登录守卫同页面。"""
+    if not is_admin_allowed():
+        return redirect("/admin/login")
+    try:
+        limit = int(request.args.get("limit") or _HIST_LIMIT_DEFAULT)
+    except (TypeError, ValueError):
+        limit = _HIST_LIMIT_DEFAULT
+    if limit not in _HIST_LIMITS:
+        limit = _HIST_LIMIT_DEFAULT
+    return _history_csv(_history_rows(limit))
 
 
 @console_bp.route("/admin/alerts/mute", methods=["POST"])

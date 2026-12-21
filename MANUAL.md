@@ -66,7 +66,7 @@ OA-Flask/
 ├── auth_admin.py              后台登录中心：统一登录/登出/改 Token/登录审计（/admin/login）
 ├── console_admin.py           统一后台 /admin/login 渲染（登录卡 + 大盘/服务目录/日志审计/系统设置）与只读聚合
 ├── probe.py                   健康探针：数据库 + 四个流程跑真实查询，结果落盘 health.json
-├── selftest.py                666 项逻辑自检，不连库，含健康端点/追踪断言
+├── selftest.py                680 项逻辑自检，不连库，含健康端点/追踪断言
 ├── db_check.py                数据库连通性诊断，把错误码翻译成处置步骤
 ├── requirements.txt           5 个依赖
 ├── .env.example               环境变量模板 + OA 对接说明
@@ -380,6 +380,7 @@ url  = /spa/H5/{dir}/{requestid}.html?e={exp}&s={sig}  # TTL>0
 |---|---|---|
 | 登录 / 登出 | `GET|POST /admin/login`、`GET|POST /admin/logout` | 未登录 GET 直接渲染登录卡（不再 302 到自身）。「记住我」种 7 天 permanent 会话，普通登录按会话 TTL（默认 8 小时）。校验在 `auth_admin.admin_login`，页面渲染在 `console_admin.admin_login_page` |
 | 大盘（默认页签） | `GET /admin/login`（`tab=dash`） | 4 张指标卡（注册 API 服务数 / 数据库探针 / 近 24 小时调用与成功率 / 近 24 小时失败数）+ 调用趋势（纯 SVG 柱图：蓝=成功、红=失败；默认近 24h 小时桶，点卡片右上「7 天」切按日桶 `?tab=dash&trend=7d`，7 天汇总连轮转归档一起读并缓存在 `logs/daily_stats.json` 120 秒）+ 错误分布横条（按失败状态码聚合，人话映射）+ 3 张服务健康卡（状态灯、成功率、平均耗时、24h 次数、缓存页数、探针异常展开）+ 最近异常事件；顶栏控制条含「立即检测」（`?tab=dash&probe=1` 同步跑一轮探针）与告警静默按钮；整卡下钻到 `?tab=logs&path=<路由>`；页面每 30 秒静默比对 `/admin/console/data`，有变化时只拉 `GET /admin/login?tab=dash&frag=1` 替换 `#dashRoot` 内部 HTML（不整页 reload，筛选/滚动/其它页签状态不丢） |
+| 巡检历史 | `GET /admin/login?tab=alerts&sub=history`、`GET /admin/alerts/history/export?limit=N` | 近 N 轮探针历史表（`limit` 10/20/50，默认 20）：时间 / 整体结果 / 数据库 / 各服务（正常/失败 + 耗时 + 错误码，停用显示已停用），表头给近 N 轮可用率、最大连续失败、最近恢复；导出 CSV（带 BOM、防公式注入）；无历史显示「暂无历史」 |
 | 服务目录 | `GET /admin/login?tab=services`、`POST /admin/alerts/patrol/services`（带隐藏 `next=services`） | 每个流程一张卡片：名称 / tag / 主表 / build 路由 / 缓存目录与 URL 前缀 / 落盘目录 / 当前探针状态 / 近 24h 成功率 / 缓存页数 / 查看该接口日志；卡片内联表单可改 `display_name`、`slow_ms`、`note`、`enabled_check`、`enabled_alert`、`in_daily_summary`，保存复用巡检项接口并回本页带横幅（与「告警 → 巡检配置」5 张卡片共用同一份 `services` 配置，审计 `config_save`） |
 | 日志审计 | `GET /admin/login?tab=logs` | 服务健康探针面板（含「立即检测」`?probe=1` 强制复测）、5 张统计卡片（记录数 / 直接读取 / 首次生成 / 异常数 / 平均耗时）、筛选器（单据 ID / 接口 / 动作，GET 到 `/admin/login` 带 hidden `tab=logs`）与日志表格 |
 | 告警 | `GET /admin/login?tab=alerts`、`POST /admin/alerts/test`、`POST /admin/alerts/ack`、`POST /admin/alerts/mute` | 告警通道状态（已启用/未配置 + 上次发送结果 + 规则阈值）、「发送测试消息」按钮（`EXIT_OA_MSG_ENABLED=0` 时只记日志不发网络）、最近 50 条告警记录（可按服务/事件筛选，含触发/冷却/恢复/人工确认），未配齐时页面给 `.env` 引导；写操作守登录，审计入 `admin_auth.jsonl`（alert_test / alert_ack）。**告警静默窗口**：大盘顶栏与告警页提供静默表单（时长下拉 30 分钟 / 1 小时 / 2 小时 + 原因输入框 `reason`，选填 ≤100 字 +「开启静默」）与「取消静默」（`POST /admin/alerts/mute`，静默状态存 `logs/alert_state.json` 的 `mute` 字段，1~1440 分钟），静默中回显到期时间/剩余/操作人/原因，窗口内告警事件照常记录与推进状态机但不发 OA 消息（事件标 `muted=true`、表格显示「静默未发」），到期后故障仍在按冷却规则重新通知；审计 `alert_mute` |
@@ -705,7 +706,7 @@ rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html
 pip install -r requirements.txt
 cp .env.example .env          # 填 OA_DB_PASSWORD
 python db_check.py            # 配置 / 端口 / 认证 / 目标库四步逐项验证
-python selftest.py            # 666 项逻辑自检，不连库（签名/缓存/取参/模板注入/CORS/错误码/健康端点）
+python selftest.py            # 680 项逻辑自检，不连库（签名/缓存/取参/模板注入/CORS/错误码/健康端点）
 python app.py                 # 默认 127.0.0.1:5000（仅本机）；要让同网段手机访问才设 EXIT_DEV_HOST=0.0.0.0
 ```
 
@@ -813,7 +814,7 @@ bash reload.sh
 ### 11.7 上线前自检
 
 ```bash
-python selftest.py                    # 期望：全部通过（666 项）
+python selftest.py                    # 期望：全部通过（680 项）
 
 # 真实单号生成
 curl -s -X POST http://127.0.0.1:5000/api/exit-permit/build-by-req \

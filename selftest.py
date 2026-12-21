@@ -3474,4 +3474,99 @@ finally:
     _notify._cfg.ALERT_RECOVER_THRESHOLD = _o34["recover"]
     _sh.rmtree(_p34, ignore_errors=True)
 
+print("\n[35] P1-2 巡检历史表（近 N 轮探针历史 + 导出 CSV）")
+import auth_admin as _auth35
+_p35 = tempfile.mkdtemp(prefix="selftest-hist-")
+_o35 = {
+    "hist": _probe.HISTORY_FILE, "auth": _auth35.AUTH_LOG_FILE,
+    "ops": _console.OPS_LOG_FILE, "health": _probe.HEALTH_FILE,
+    "state": _notify.ALERT_STATE_FILE, "alerts": _notify.ALERTS_FILE,
+    "cfg": _cc.CONFIG_FILE, "bak": _cc.BAK_FILE,
+}
+try:
+    _probe.HISTORY_FILE = os.path.join(_p35, "probe_history.jsonl")
+    _auth35.AUTH_LOG_FILE = os.path.join(_p35, "admin_auth.jsonl")
+    _console.OPS_LOG_FILE = os.path.join(_p35, "admin_ops.jsonl")
+    _probe.HEALTH_FILE = os.path.join(_p35, "health.json")
+    _notify.ALERT_STATE_FILE = os.path.join(_p35, "alert_state.json")
+    _notify.ALERTS_FILE = os.path.join(_p35, "alerts.jsonl")
+    _cc.CONFIG_FILE = os.path.join(_p35, "console_config.json")
+    _cc.BAK_FILE = os.path.join(_p35, "console_config.bak")
+    _cc._cache.update({"key": None, "data": None})
+    _authz._login_state.clear()
+    _c35 = _app.test_client()
+    _c35.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+
+    def _hrow(ts, ok_719=True, fail_724=False, disabled=False, db_ok=True, code=207):
+        return {
+            "ts": ts, "all_ok": ok_719 and not fail_724 and db_ok, "db_ok": db_ok,
+            "apis": [
+                {"tag": "719", "ok": ok_719, "ms": 12, "code": None, "disabled": disabled},
+                {"tag": "724", "ok": not fail_724, "ms": 3, "code": code if fail_724 else None, "disabled": False},
+            ],
+        }
+    # 无历史：页面 200 且显示暂无历史、不报错
+    _r = _c35.get("/admin/login?tab=alerts&sub=history")
+    _h35 = _r.get_data(as_text=True)
+    check("P1-2 巡检历史页无历史时 200 且显示暂无历史",
+          _r.status_code == 200 and "暂无历史" in _h35 and "近 20 轮" in _h35, _r.status_code)
+    # 二级标签含巡检历史，两个子页互相可达
+    check("P1-2 告警子页签含「巡检历史」且各子页含入口",
+          'href="/admin/login?tab=alerts&sub=history"' in _h35 and "巡检历史" in _h35
+          and 'href="/admin/login?tab=alerts&sub=history"' in _c35.get("/admin/login?tab=alerts&sub=patrol").get_data(as_text=True), "")
+
+    # 写入 25 行，其中一行失败、一行 DB 失败
+    with open(_probe.HISTORY_FILE, "w", encoding="utf-8") as _f:
+        for _i in range(25):
+            _f.write(json.dumps(_hrow(f"2026-12-21 08:{_i:02d}:00", fail_724=(_i == 23), db_ok=(_i != 5)),
+                                ensure_ascii=False) + "\n")
+    _h35 = _c35.get("/admin/login?tab=alerts&sub=history").get_data(as_text=True)
+    check("P1-2 历史表默认近 20 轮（显示 20 行）", _h35.count("<tr>") == 20 + 1, _h35.count("<tr>"))
+    check("P1-2 概览按所选轮数统计（近 20 轮可用率 90.0%）", "近 20 轮可用率 <b>90.0%</b>" in _h35, "")
+    # 表头含服务名与 tag，含时间/整体结果/数据库列
+    check("P1-2 表头含时间/整体结果/数据库/服务列",
+          all(t in _h35 for t in ("时间", "整体结果", "数据库", "#719", "#724")) and "出门证" in _h35, "")
+    # 失败行显示失败与错误码 207；正常行显示正常与耗时
+    check("P1-2 失败行显示失败与错误码、正常行显示耗时",
+          "失败" in _h35 and "207" in _h35 and "12 ms" in _h35, "")
+    # 整体结果与数据库列均显示
+    check("P1-2 含整体结果与数据库正常/失败标记", "<span class=ok>正常</span>" in _h35 and "<span class=bad>异常</span>" in _h35, "")
+    # 切换近 10 轮只显示 10 行
+    _h35_10 = _c35.get("/admin/login?tab=alerts&sub=history&limit=10").get_data(as_text=True)
+    check("P1-2 limit=10 只显示 10 行", _h35_10.count("<tr>") == 10 + 1, _h35_10.count("<tr>"))
+    # 非法 limit 回落默认 20
+    _h35_bad = _c35.get("/admin/login?tab=alerts&sub=history&limit=abc").get_data(as_text=True)
+    check("P1-2 非法 limit 回落默认 20 轮", _h35_bad.count("<tr>") == 20 + 1, _h35_bad.count("<tr>"))
+    check("P1-2 limit=50 显示全部 25 行", _c35.get("/admin/login?tab=alerts&sub=history&limit=50").get_data(as_text=True).count("<tr>") == 25 + 1, "")
+    # 导出 CSV：带 BOM、列头含服务、含失败码
+    _rc = _c35.get("/admin/alerts/history/export?limit=50")
+    _csv35 = _rc.get_data(as_text=True)
+    check("P1-2 导出 CSV 200 且带 BOM 与表头",
+          _rc.status_code == 200 and _rc.headers.get("Content-Disposition", "").startswith("attachment;")
+          and _csv35.startswith("\ufeff") and "服务 719" in _csv35 and "服务 724" in _csv35, _rc.status_code)
+    check("P1-2 导出 CSV 含 25 行数据与失败码",
+          len(_csv35.strip().splitlines()) == 26 and "码207" in _csv35, len(_csv35.strip().splitlines()))
+    # 未登录访问导出 302
+    _c35n = _app.test_client()
+    _c35n.post("/admin/logout")
+    _authz._login_state.clear()
+    _rn = _c35n.get("/admin/alerts/history/export")
+    check("P1-2 未登录导出 302 回登录", _rn.status_code == 302, _rn.status_code)
+    # 历史文件损坏行跳过不报错
+    with open(_probe.HISTORY_FILE, "a", encoding="utf-8") as _f:
+        _f.write("not-json-line\n")
+    _r_bad = _c35.get("/admin/login?tab=alerts&sub=history")
+    check("P1-2 历史文件含坏行仍 200", _r_bad.status_code == 200, _r_bad.status_code)
+finally:
+    _probe.HISTORY_FILE = _o35["hist"]
+    _auth35.AUTH_LOG_FILE = _o35["auth"]
+    _console.OPS_LOG_FILE = _o35["ops"]
+    _probe.HEALTH_FILE = _o35["health"]
+    _notify.ALERT_STATE_FILE = _o35["state"]
+    _notify.ALERTS_FILE = _o35["alerts"]
+    _cc.CONFIG_FILE = _o35["cfg"]
+    _cc.BAK_FILE = _o35["bak"]
+    _cc._cache.update({"key": None, "data": None})
+    _sh.rmtree(_p35, ignore_errors=True)
+
 print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))

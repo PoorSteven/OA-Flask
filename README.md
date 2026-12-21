@@ -17,7 +17,7 @@
 pip install -r requirements.txt
 cp .env.example .env                    # 必须填 OA_DB_PASSWORD，否则启动即退出
 python db_check.py                      # 先验配置/网络/认证，全 OK 再启动
-python selftest.py                      # 逻辑自检，666 项，不连库
+python selftest.py                      # 逻辑自检，680 项，不连库
 python app.py                           # 默认只绑 127.0.0.1:5000
 ```
 
@@ -64,7 +64,7 @@ probe.py            健康探针：数据库 + 四个流程跑真实查询函数
 routes/             permit_api（业务接口，四个 build 共用 handle_build_route）
 services/           common（缓存/签名/模板注入）+ 四个流程各一个查询文件
 templates/          四个 H5 版式（HTML 全在这里，service 里没有 HTML；726 为独立测试版模板）
-selftest.py         666 项逻辑自检（签名/缓存/取参/模板注入/CORS/错误码/健康端点/追踪/四个流程）
+selftest.py         680 项逻辑自检（签名/缓存/取参/模板注入/CORS/错误码/健康端点/追踪/四个流程）
 ```
 
 ## 常用脚本
