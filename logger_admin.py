@@ -3,7 +3,6 @@ from __future__ import annotations  # 注解延迟求值：兼容 Python <3.10�
 import json
 import logging
 import os
-import time
 from collections import deque
 from datetime import datetime
 from flask import g, request
@@ -27,7 +26,7 @@ def recent_health() -> dict | None:
     部署侧用 cron 定时跑 `probe.py` 即可让缓存持续新鲜，详见 DEPLOY 文档。
     """
     try:
-        from probe import INTERVAL, load_cached
+        from probe import load_cached
         data = load_cached()
     except Exception:
         logger.warning("读取探针缓存失败", exc_info=True)

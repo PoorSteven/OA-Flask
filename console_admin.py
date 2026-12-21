@@ -73,7 +73,6 @@ _ERROR_LABEL = {
 
 
 OPS_LOG_FILE = os.path.join(_config.LOG_DIR, "admin_ops.jsonl")
-_CACHE_CLEAN_EVENTS = ("cache_clean", "cache_clean_denied", "cache_expired_clean", "cache_expired_denied")
 _cache_clean_lock = threading.Lock()
 
 def _record_ops_event(event: str, ok: bool, detail: str = "", tag: str = "", deleted: int | None = None, operator: str = ""):
@@ -267,7 +266,7 @@ def _api_try_run(tag: str, request_id: str = "") -> dict:
     返回结构固定（含失败）：ok/tag/name/requestid/ms/query_ms/render_ms/html_len/items/
     stage/error_code/hint/detail；stage ∈ {"", tag, requestid, sample, probe, query, render}。
     """
-    from db import DbError, get_db_connection, describe_db_error
+    from db import DbError, get_db_connection
     from db_check import ERROR_HINTS, extract_error_code
     from routes.permit_api import is_valid_request_id
     from services.common import calc_doc_fingerprint

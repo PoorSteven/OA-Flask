@@ -21,7 +21,6 @@ _gen_failed = Counter()          # flow tag -> n
 _db_total = Counter()            # 成功查库次数
 _db_failed = Counter()           # stage -> n（看哪一步最常挂）
 _last_duration_ms = {}           # path -> 最近一次耗时（gauge 近似值）
-_started_ts = None
 
 _SKIP_PATHS = frozenset(("/healthz", "/readyz", "/metrics"))
 # 后台统一入口 /admin/login 及其页签切换、旧地址重定向、数据接口都不计进业务流量

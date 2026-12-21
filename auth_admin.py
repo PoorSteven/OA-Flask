@@ -35,10 +35,9 @@ import secrets
 import threading
 import time
 from datetime import datetime, timedelta
-from html import escape
 from urllib.parse import urlsplit
 
-from flask import Blueprint, current_app, jsonify, redirect, request, session, url_for
+from flask import Blueprint, current_app, redirect, request, session, url_for
 
 import config as _config
 from config import BASE_DIR, LOG_DIR
@@ -68,28 +67,6 @@ def current_token() -> str:
 def _set_runtime_token(value: str):
     with _runtime_token_lock:
         _runtime_token[0] = (value or "").strip()
-
-
-def _env_value(key: str) -> str:
-    """从 .env 文件现读一个键的值（不依赖启动时快照，供改密页回填检测用）。
-
-    本进程改口令会同时写 .env 与更新内存，故内存值与 .env 应当一致；
-    这里主要兜底“运维直接改了 .env 但没重启”时页面要显示的旧值以 .env 为准的情形。
-    """
-    path = os.path.join(BASE_DIR, ".env")
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    if k.strip() == key:
-                        return v.strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return ""
 
 
 def _write_token_to_env(new_token: str) -> bool:

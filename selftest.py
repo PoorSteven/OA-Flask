@@ -138,7 +138,7 @@ rel_url = common.make_page_url("/spa/H5/exit", "353228")
 check("留空时仍返回相对路径", rel_url == "/spa/H5/exit/353228.html", rel_url)
 
 print("[5] extract_req_id 宽容取参")
-from flask import Flask, request
+from flask import Flask
 from routes.permit_api import extract_req_id
 
 _t = Flask(__name__)
@@ -198,9 +198,6 @@ check("单据信息按 申请|接收 成对渲染",
       and "pair('经办人'" in _src724 and "'接收人'" in _src724)
 
 print("[6b] 四个流程模板均已外置且注入方式一致")
-import io as _io
-import os as _os
-from config import BASE_DIR as _BASE
 from services.exit_719 import build_h5_html_719
 from services.temp_exit_720 import build_h5_html_720
 from services.test_exit_726 import build_h5_html_726
@@ -542,7 +539,7 @@ _r = _c.get("/readyz")
 check("GET /readyz 无新鲜探针时 503 not_ready",
       _r.status_code == 503 and _r.get_json().get("status") == "not_ready", _r.get_json())
 # 再造一份新鲜缓存，验证 /readyz 转绿 + 探针新鲜度三态（新鲜/过期/损坏）
-import json as _json, time as _time
+import time as _time
 _probe._save({"checked_at": "2099-01-01 00:00:00", "checked_ts": int(_time.time()), "all_ok": True, "db": {}, "apis": {}})
 _r = _c.get("/readyz")
 check("GET /readyz 有新鲜探针且全绿时 200 ready",
@@ -581,7 +578,6 @@ for _p, _want in [("H5/exit/123.html", True), ("H5/temp-exit/42.html", True),
 
 print("[15] 进程内限流（默认关；开时固定窗口计数超阈值拦截）")
 check("默认限流关（limit=0 时永不拦）", is_rate_limited("10.0.0.1") is False)
-import importlib as _il
 import routes.permit_api as _pa
 _orig_lim = _pa.RATE_LIMIT_PER_MINUTE
 _orig_win = _pa.RATE_LIMIT_WINDOW_SECONDS
@@ -1732,9 +1728,7 @@ finally:
 
 print("\n[25] 告警配置导出 Excel")
 import io as _io25
-import re as _re25
 import zipfile as _zip25
-_P25 = _console._alert_config_xlsx
 _orig_env25 = _console._alert_env_values
 _console._alert_env_values = lambda: {
     "EXIT_OA_MSG_ENABLED": "1", "EXIT_OA_MSG_RECEIVERS": "38,39",

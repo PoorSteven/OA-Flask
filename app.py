@@ -35,7 +35,6 @@ from config import (
     PROXY_FIX_COUNT,
     SECRET_KEY,
     API_AUTH_TOKEN,
-    LOG_DIR,
     LOG_LEVEL,
     MAX_CONTENT_LENGTH,
     H5_HMAC_SECRET,
@@ -43,7 +42,7 @@ from config import (
 )
 from services.common import format_display_path
 from routes.permit_api import permit_bp
-from logger_admin import get_client_ip, recent_health
+from logger_admin import recent_health
 from auth_admin import auth_bp
 from console_admin import console_bp
 import metrics as _metrics
@@ -53,8 +52,6 @@ _TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # 进程启动时刻：/healthz 的 uptime 基准（time.time 而非 monotonic，方便跨重启对账）
 _PROCESS_START_TS = time.time()
-
-_warn_paths = set()
 
 
 def _new_trace_id() -> str:

@@ -59,7 +59,6 @@ ALERTS_FILE = os.path.join(_cfg.LOG_DIR, "alerts.jsonl")
 NOTIFY_LOG_FILE = os.path.join(_cfg.LOG_DIR, "notify.jsonl")
 
 EVENTS = ("trigger", "recover", "silence", "ack")
-EVENT_LABEL = {"trigger": "触发告警", "recover": "恢复通知", "silence": "冷却中", "ack": "人工确认"}
 MAX_ALERT_LINES = 500          # alerts.jsonl 滚动上限（行）
 TOKEN_TTL = 1800               # tokens 默认有效期（秒）；服务端返回 expiresIn 时以其为准
 _SEND_PATH = "/api/ec/dev/message/sendCustomMessageSingle"
