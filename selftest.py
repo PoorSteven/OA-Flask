@@ -3569,4 +3569,134 @@ finally:
     _cc._cache.update({"key": None, "data": None})
     _sh.rmtree(_p35, ignore_errors=True)
 
+print("\n[36] P1-3 过期产物清理与占用展示")
+_orig_ops36 = _console.OPS_LOG_FILE
+_orig_flows36 = _console.FLOWS
+_orig_spa36 = _console._config.SPA_ROOT_DIR
+_orig_keep36 = _console._config.SPA_CACHE_KEEP_DAYS
+_p36 = tempfile.mkdtemp(prefix="selftest-spa36-")
+_spa36 = os.path.join(_p36, "spa")
+_d36_exit = os.path.join(_spa36, "H5", "exit")
+_d36_test = os.path.join(_spa36, "H5", "test-exit")
+for _d in (_d36_exit, _d36_test):
+    os.makedirs(_d, exist_ok=True)
+_old_ts = time.time() - 40 * 86400      # 40 天前 → 超 30 天算过期
+_new_ts = time.time() - 1 * 86400       # 1 天前 → 不过期
+for _name, _ts in (("old1.html", _old_ts), ("old2.HTML", _old_ts), ("new1.html", _new_ts)):
+    _p = os.path.join(_d36_exit, _name)
+    with open(_p, "w", encoding="utf-8") as _f:
+        _f.write("<html>" + "x" * 200 + "</html>")
+    os.utime(_p, (_ts, _ts))
+for _name, _ts in (("keep.txt", _old_ts), ("old.bin", _old_ts)):
+    _p = os.path.join(_d36_exit, _name)
+    with open(_p, "w", encoding="utf-8") as _f:
+        _f.write("x")
+    os.utime(_p, (_ts, _ts))
+os.makedirs(os.path.join(_d36_exit, "sub"), exist_ok=True)
+_p_sub = os.path.join(_d36_exit, "sub", "deep-old.html")
+with open(_p_sub, "w", encoding="utf-8") as _f:
+    _f.write("x")
+os.utime(_p_sub, (_old_ts, _old_ts))
+_p_test = os.path.join(_d36_test, "t-old.html")
+with open(_p_test, "w", encoding="utf-8") as _f:
+    _f.write("<html>old</html>")
+with open(os.path.join(_d36_test, "t-new.html"), "w", encoding="utf-8") as _f:
+    _f.write("<html>new</html>")
+os.utime(_p_test, (_old_ts, _old_ts))
+import flows as _flows_mod36
+_new_flows36 = tuple(
+    _flows_mod36.FlowDefinition(
+        tag=f.tag, name=f.name, table=f.table, output_dir=os.path.join(_spa36, "H5", f.dir_name),
+        url_prefix="/spa/H5/" + f.dir_name, route=f.route, query_ref=f.query_ref, render_ref=f.render_ref,
+    ) for f in _flows_mod36.FLOWS
+)
+_console.OPS_LOG_FILE = os.path.join(_p36, "admin_ops.jsonl")
+_console.FLOWS = _new_flows36
+_console._config.SPA_ROOT_DIR = _spa36
+_console._config.SPA_CACHE_KEEP_DAYS = 30
+try:
+    _u36 = _console._cache_dir_usage(_d36_exit)
+    check("P1-3 占用统计：页数/过期页/字节数",
+          _u36["pages"] == 3 and _u36["expired"] == 2 and _u36["bytes"] > 0 and _u36["keep_days"] == 30, _u36)
+    check("P1-3 _fmt_bytes 格式化", _console._fmt_bytes(0) == "0 B" and _console._fmt_bytes(2048) == "2.0 KB"
+          and _console._fmt_bytes(3 * 1024 * 1024) == "3.0 MB" and _console._fmt_bytes(None) == "—", _console._fmt_bytes(2048))
+    _authz._login_state.clear()
+    _c36 = _app.test_client()
+    _rl36 = _c36.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"}, follow_redirects=False)
+    check("P1-3 测试会话登录成功", _rl36.status_code == 302, _rl36.status_code)
+    _h36 = _c36.get("/admin/login?tab=dash").get_data(as_text=True)
+    check("P1-3 大盘服务卡显示占用与过期数及清理过期按钮",
+          "缓存页 3（" in _h36 and "过期 2" in _h36 and 'action="/admin/cache/clean_expired"' in _h36
+          and "清理过期（&gt;30 天）" in _h36, "")
+    check("P1-3 服务目录卡片显示产物占用明细",
+          "产物占用：" in _c36.get("/admin/login?tab=services").get_data(as_text=True)
+          and "个缓存页" in _c36.get("/admin/login?tab=services").get_data(as_text=True), "")
+    check("P1-3 设置页运行环境显示 SPA 产物汇总",
+          "SPA 产物目录大小 / 页数" in _c36.get("/admin/login?tab=settings").get_data(as_text=True), "")
+    _r36 = _c36.post("/admin/cache/clean_expired", data={"tag": "719", "dir": "exit"}, follow_redirects=False)
+    _loc36 = _r36.headers.get("Location") or ""
+    check("P1-3 POST 清理过期 302 带 exp_done/exp_n=2",
+          _r36.status_code == 302 and "exp_done=719" in _loc36 and "exp_n=2" in _loc36, _loc36)
+    check("P1-3 过期 html 被删、未过期与非 html/子目录保留",
+          not os.path.exists(os.path.join(_d36_exit, "old1.html"))
+          and os.path.exists(os.path.join(_d36_exit, "new1.html"))
+          and os.path.exists(os.path.join(_d36_exit, "keep.txt"))
+          and os.path.exists(_p_sub), os.listdir(_d36_exit))
+    check("P1-3 其它流程过期页不受影响", os.path.isfile(_p_test), "")
+    _r36 = _c36.get("/admin/login?tab=dash&exp_done=719&exp_n=2")
+    check("P1-3 大盘显示清理过期成功提示",
+          "已清理流程 719 的 2 个过期缓存页" in _r36.get_data(as_text=True), "")
+    # 幂等：再清 0
+    _r36 = _c36.post("/admin/cache/clean_expired", data={"tag": "719", "dir": "exit"}, follow_redirects=False)
+    check("P1-3 重复清理过期幂等（0 个）",
+          _r36.status_code == 302 and "exp_n=0" in (_r36.headers.get("Location") or ""), _r36.headers.get("Location"))
+    # dir 不匹配被拒 + 审计
+    _r36 = _c36.post("/admin/cache/clean_expired", data={"tag": "724", "dir": "exit"}, follow_redirects=False)
+    check("P1-3 dir 不匹配被拒且不删文件",
+          _r36.status_code == 302 and "exp_err=" in (_r36.headers.get("Location") or "")
+          and "exp_done=" not in (_r36.headers.get("Location") or "")
+          and os.path.isfile(_p_test), _r36.headers.get("Location"))
+    _audit36 = [json.loads(x) for x in open(_console.OPS_LOG_FILE, encoding="utf-8") if x.strip()]
+    check("P1-3 审计记录 cache_expired_clean(deleted=2) 与 cache_expired_denied",
+          any(a["event"] == "cache_expired_clean" and a.get("deleted") == 2 and a["tag"] == "719" for a in _audit36)
+          and any(a["event"] == "cache_expired_denied" for a in _audit36), _audit36[:3])
+    # JSON 模式
+    _r36 = _c36.post("/admin/cache/clean_expired", data={"tag": "726", "dir": "test-exit"},
+                     headers={"Accept": "application/json"})
+    _j36 = _r36.get_json() or {}
+    check("P1-3 Accept json 返回 deleted/keep_days",
+          _r36.status_code == 200 and _j36.get("ok") is True and _j36.get("deleted") == 1
+          and _j36.get("keep_days") == 30 and _j36.get("dir") == "test-exit", _j36)
+    check("P1-3 未过期页保留", os.path.isfile(os.path.join(_d36_test, "t-new.html")), "")
+    # 越界拒绝
+    _bad36 = _flows_mod36.FlowDefinition(
+        tag="797", name="越界过期测试", table="t", output_dir=_p36,
+        url_prefix="/spa/H5/x", route="/api/x", query_ref="services.common.text", render_ref="services.common.text",
+    )
+    _console.FLOWS = _new_flows36 + (_bad36,)
+    _r36 = _c36.post("/admin/cache/clean_expired", data={"tag": "797"}, follow_redirects=False)
+    check("P1-3 output_dir 越界被拒", _r36.status_code == 302 and "exp_err=" in (_r36.headers.get("Location") or ""),
+          _r36.headers.get("Location"))
+    # 未登录
+    _c36n = _app.test_client()
+    _authz._login_state.clear()
+    _r36 = _c36n.post("/admin/cache/clean_expired", data={"tag": "719", "dir": "exit"}, follow_redirects=False)
+    check("P1-3 未登录 POST 被 302 回登录",
+          _r36.status_code == 302 and "/admin/login" in (_r36.headers.get("Location") or ""), _r36.status_code)
+    # keep_days<=0 不清理（防误删）
+    _c36.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    os.utime(os.path.join(_d36_exit, "new1.html"), (_old_ts, _old_ts))
+    _console._config.SPA_CACHE_KEEP_DAYS = 0
+    check("P1-3 keep_days=0 不删任何页", _console._clear_expired_flow_cache(_d36_exit, keep_days=0) == 0
+          and os.path.isfile(os.path.join(_d36_exit, "new1.html")), "")
+    _console._config.SPA_CACHE_KEEP_DAYS = 30
+    # 页面不泄露绝对路径
+    check("P1-3 大盘不泄露绝对路径", "selftest-spa36" not in _c36.get("/admin/login?tab=dash").get_data(as_text=True), "")
+finally:
+    _console.OPS_LOG_FILE = _orig_ops36
+    _console.FLOWS = _orig_flows36
+    _console._config.SPA_ROOT_DIR = _orig_spa36
+    _console._config.SPA_CACHE_KEEP_DAYS = _orig_keep36
+    _sh.rmtree(_p36, ignore_errors=True)
+
 print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))

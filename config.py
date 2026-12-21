@@ -183,6 +183,9 @@ H5_PAGE_TTL_SECONDS = _env_int("EXIT_PAGE_TTL_SECONDS", 0)
 # 本地单页缓存有效期（秒）：超时强制重新查库，避免作废后旧页仍被扫出"有效"
 CACHE_TTL_SECONDS = _env_int("EXIT_CACHE_TTL_SECONDS", 86400)
 
+# 历史单页保留天数（P1-3）：mtime 超过 N 天的 data/www/spa/**/*.html 可在服务卡「清理过期」手动清理
+SPA_CACHE_KEEP_DAYS = _env_int("EXIT_SPA_CACHE_KEEP_DAYS", 30)
+
 # 反向代理可信层数：0 = 不信任 X-Forwarded-For
 PROXY_FIX_COUNT = _env_int("EXIT_PROXY_FIX_COUNT", 0)
 

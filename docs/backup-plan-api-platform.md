@@ -100,7 +100,7 @@
 |---|---|---|
 | D1 巡检调度提示 | 仓库内无调度器，`probe.py` 靠 cron 触发；后台已能配多个时间点但实际频率由 cron 决定。改法零风险：巡检页显示「最近探针时间 vs 计划时间点」偏差并黄条提示，部署文档明确 cron 间隔 ≤ 最小时间点间隔 | 0.3d |
 | D2 726 展示隔离 | `DEFAULT_SERVICES["726"]` 目前巡检/告警/日报全开；建议默认不进日报与告警，演示需要时后台手动开，或文案标「测试」 | 0.2d |
-| D3 过期单页清理 | `data/www/spa/` 按 mtime 清理超过 N 天的历史页（现仅 R-08 全清），带审计 | 0.3d |
+| D3 过期单页清理 ✅ 已完成（P1-3） | `data/www/spa/` 按 mtime 清理超过 N 天（`EXIT_SPA_CACHE_KEEP_DAYS`，默认 30）的历史页：大盘服务卡「清理过期（>N 天）」→ `POST /admin/cache/clean_expired`（同 R-08 的目录校验/锁/JSON 口径，审计 `cache_expired_clean`/`cache_expired_denied`）；占用展示见服务卡、服务目录、设置页运行环境 | 0.3d |
 | D4 CSP 头 | H5 与后台全内联无外链，可直接加 `Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:` | 0.05d |
 | D5 文档口径统一 | `expansion-roadmap.md` / `thesis-traceability.md` 残留 `377 项`、`ops-console-requirements.md` 残留 `510 PASS`，统一到 562 或标快照日期 | 0.1d |
 | D6 726 模板残留 | 模板第 545 行 `fetch(API + '/api/form?...')` 指向不存在接口；`applyState` 对真实数据岛也生效（`?state=void`/`?empty=1` 可改真实单页）。写入「726 模板转正前清理清单」即可 | 0.1d |

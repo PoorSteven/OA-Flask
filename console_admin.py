@@ -73,7 +73,7 @@ _ERROR_LABEL = {
 
 
 OPS_LOG_FILE = os.path.join(_config.LOG_DIR, "admin_ops.jsonl")
-_CACHE_CLEAN_EVENTS = ("cache_clean", "cache_clean_denied")
+_CACHE_CLEAN_EVENTS = ("cache_clean", "cache_clean_denied", "cache_expired_clean", "cache_expired_denied")
 _cache_clean_lock = threading.Lock()
 
 def _record_ops_event(event: str, ok: bool, detail: str = "", tag: str = "", deleted: int | None = None, operator: str = ""):
@@ -180,6 +180,68 @@ def _clear_flow_cache(output_dir: str) -> int:
             except OSError:
                 continue
     return deleted
+
+def _clear_expired_flow_cache(output_dir: str, keep_days: int | None = None, now: float | None = None) -> int:
+    """P1-3 只删 output_dir 顶格 *.html 中 mtime 超过 keep_days 天的（不递归、不跟符号链接）。
+
+    keep_days 默认取 config.SPA_CACHE_KEEP_DAYS；<=0 视为不清理（防误删全部）。幂等。
+    """
+    days = _config.SPA_CACHE_KEEP_DAYS if keep_days is None else int(keep_days)
+    if days <= 0 or not os.path.isdir(output_dir):
+        return 0
+    cutoff = (time.time() if now is None else float(now)) - days * 86400.0
+    deleted = 0
+    with _cache_clean_lock:
+        for entry in os.scandir(output_dir):
+            try:
+                if not entry.name.lower().endswith(".html"):
+                    continue
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if entry.stat().st_mtime >= cutoff:
+                    continue
+                os.unlink(entry.path)
+                deleted += 1
+            except OSError:
+                continue
+    return deleted
+
+def _cache_dir_usage(output_dir: str) -> dict:
+    """P1-3 单个落盘目录占用：html 页数、过期页数、总字节（仅顶层文件，不递归）。异常回落 0。"""
+    out = {"pages": 0, "expired": 0, "bytes": 0, "keep_days": _config.SPA_CACHE_KEEP_DAYS}
+    try:
+        if not os.path.isdir(output_dir):
+            return out
+        days = _config.SPA_CACHE_KEEP_DAYS
+        cutoff = time.time() - days * 86400.0 if days > 0 else None
+        with os.scandir(output_dir) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file() or entry.is_symlink():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                out["bytes"] += st.st_size
+                if entry.name.lower().endswith(".html"):
+                    out["pages"] += 1
+                    if cutoff is not None and st.st_mtime < cutoff:
+                        out["expired"] += 1
+    except OSError:
+        pass
+    return out
+
+def _spa_usage_txt() -> str:
+    """P1-3 全部注册流程落盘产物汇总（字节/页数/过期页）；只给汇总数值不暴露绝对路径。"""
+    total_bytes = pages = expired = 0
+    for f in FLOWS:
+        u = _cache_dir_usage(f.output_dir)
+        total_bytes += int(u.get("bytes") or 0)
+        pages += int(u.get("pages") or 0)
+        expired += int(u.get("expired") or 0)
+    days = _config.SPA_CACHE_KEEP_DAYS
+    return (f'{_fmt_bytes(total_bytes)} / {pages} 页'
+            f'（超过 {days} 天未访问的过期页 {expired} 个）')
 
 def _resolve_flow_for_clean(tag: str, token: str = ""):
     """按 tag 解析流程并校验 output_dir 安全：必须是 FLOWS 注册的目录、不能是 SPA 根、不能越出 SPA 根。
@@ -321,6 +383,7 @@ def _pwd_features(pwd: str) -> str:
 _AUDIT_EVENT_LABEL = {"login": "登录", "logout": "退出", "change_token": "修改口令",
                       "alert_test": "测试消息", "alert_ack": "确认告警",
                       "cache_clean": "清空缓存", "cache_clean_denied": "清空缓存（被拒）",
+                      "cache_expired_clean": "清理过期缓存", "cache_expired_denied": "清理过期缓存（被拒）",
                       "try_run": "试跑一次", "try_run_failed": "试跑一次（失败）", "try_run_denied": "试跑一次（被拒）",
                       "alert_config": "修改告警配置", "alert_mute": "告警静默窗口",
                       "config_save": "保存后台配置", "config_reset": "恢复默认配置",
@@ -618,6 +681,7 @@ def _build_dashboard_data() -> dict:
                 "requestid": err.get("requestid") or "",
             } if err else None),
             "cache_pages": _cache_page_count(f.output_dir),
+            "cache_usage": _cache_dir_usage(f.output_dir),
         })
 
     try:
@@ -677,6 +741,22 @@ def _system_data() -> dict:
 
 def _pct_txt(v) -> str:
     return f"{v}%" if v is not None else "—"
+
+def _fmt_bytes(n) -> str:
+    """字节数转人话：B / KB / MB / GB（保留 1 位小数）。None 或非法返回 —。"""
+    try:
+        v = float(n)
+    except (TypeError, ValueError):
+        return "—"
+    if v < 0:
+        return "—"
+    if v < 1024:
+        return f"{int(v)} B"
+    for unit in ("KB", "MB", "GB"):
+        v /= 1024.0
+        if v < 1024 or unit == "GB":
+            return f"{v:.1f} {unit}"
+    return f"{v:.1f} GB"
 
 
 def _system_trend_svg(rows: list) -> str:
@@ -1219,6 +1299,10 @@ def _render_dash(data: dict, frag: bool = False) -> str:
             _msgs.append(("ok", f'已清空流程 {request.args.get("clean_done")} 的 {request.args.get("clean_n", "0")} 个缓存页'))
         if request.args.get("clean_err"):
             _msgs.append(("err", f'清空缓存失败：{request.args.get("clean_err")}'))
+        if request.args.get("exp_done"):
+            _msgs.append(("ok", f'已清理流程 {request.args.get("exp_done")} 的 {request.args.get("exp_n", "0")} 个过期缓存页'))
+        if request.args.get("exp_err"):
+            _msgs.append(("err", f'清理过期缓存失败：{request.args.get("exp_err")}'))
         clean_msg = "".join(f'<div class="msg {k}">{escape(v)}</div>' for k, v in _msgs)
     total24 = data["totals24h"]["total"]
     failed24 = data["totals24h"]["failed"]
@@ -1268,18 +1352,29 @@ def _render_dash(data: dict, frag: bool = False) -> str:
             le = s["last_error"]
             note = f'<div class="errbox">最近错误 {escape(str(le.get("timestamp") or ""))}：{escape(str(le.get("msg") or le.get("error_detail") or ""))}</div>'
         _confirm = f"确认清空「{s['name']}」的 {s['cache_pages']} 个缓存页？清空后下次访问会重新查库生成。"
+        _usage = s.get("cache_usage") or {}
+        _keep_days = int(_usage.get("keep_days") or _config.SPA_CACHE_KEEP_DAYS)
+        _expired = int(_usage.get("expired") or 0)
+        _exp_confirm = (f"确认清理「{s['name']}」超 {_keep_days} 天的 {_expired} 个历史页？"
+                        f"清空后下次访问会重新查库生成。")
         svc_cards.append(
             f'<div class="svc">'
             f'<p class="t"><a href="/admin/login?tab=logs&path={escape(s["route"])}">{escape(s["tag"])} · {escape(s["name"])}</a></p>'
             f'<span class="pill {state}">● {label}</span>'
             f'<p class="m">成功率 {rate_txt} · 平均 {st["avg_ms"]} ms</p>'
-            f'<p class="m">近 24h {st["total"]} 次 · 缓存页 {s["cache_pages"]}</p>'
+            f'<p class="m">近 24h {st["total"]} 次 · 缓存页 {s["cache_pages"]}（{_fmt_bytes(_usage.get("bytes"))}）'
+            f' · 过期 {_expired}</p>'
             f'<p class="route">{escape(s["route"])}</p>{note}'
             f'<form method="post" action="/admin/cache/clean" style="margin:11px 0 0" '
             f'onsubmit="return confirm(\'{escape(_confirm, quote=True)}\')">'
             f'<input type="hidden" name="tag" value="{escape(s["tag"])}" />'
             f'<input type="hidden" name="dir" value="{escape(s["dir_name"])}" />'
-            f'<button class="mini" type="submit">清空缓存</button></form></div>'
+            f'<button class="mini" type="submit">清空缓存</button></form>'
+            f'<form method="post" action="/admin/cache/clean_expired" style="margin:6px 0 0" '
+            f'onsubmit="return confirm(\'{escape(_exp_confirm, quote=True)}\')">'
+            f'<input type="hidden" name="tag" value="{escape(s["tag"])}" />'
+            f'<input type="hidden" name="dir" value="{escape(s["dir_name"])}" />'
+            f'<button class="mini" type="submit">清理过期（&gt;{_keep_days} 天）</button></form></div>'
         )
     svc_html = "".join(svc_cards) if svc_cards else '<div class="card">注册表里还没有任何流程。新增流程请在 flows.py 加一行定义。</div>'
 
@@ -1397,6 +1492,7 @@ def _render_services(data: dict, try_res: dict | None = None, msg: str = "", msg
         st = s.get("stats24h") or {}
         rate = st.get("success_rate")
         rate_txt = f"{rate}%" if rate is not None else "—"
+        _us = s.get("cache_usage") or {}
         cards.append(f"""
 <div class="card">
   <h3>{escape(name)} <span class="legend">#{escape(key)} · {escape(s['name'])}</span>
@@ -1405,6 +1501,8 @@ def _render_services(data: dict, try_res: dict | None = None, msg: str = "", msg
   <div class="readonly"><b>缓存目录名 / URL 前缀：</b><code>{escape(s['dir_name'])}</code> · {escape(s['url_prefix'])}
     · <b>落盘目录：</b><code>{escape(s['output_dir'])}</code>
     · <a href="/admin/login?tab=logs&path={escape(s['route'])}">查看该接口日志</a></div>
+  <div class="readonly"><b>产物占用：</b>{_fmt_bytes(_us.get("bytes"))} · {int(_us.get("pages") or 0)} 个缓存页
+    · 超过 {int(_us.get("keep_days") or _config.SPA_CACHE_KEEP_DAYS)} 天未访问的过期页 {int(_us.get("expired") or 0)} 个</div>
   <form method="post" action="/admin/alerts/patrol/services" class="cfgrow">
     <input type="hidden" name="service" value="{escape(key)}" />
     <input type="hidden" name="next" value="services" />
@@ -1665,6 +1763,7 @@ def _env_rows() -> list:
         ("日志目录大小 / 文件数",
          f'{logs.get("total_mb") if logs.get("total_mb") is not None else "—"} MB / '
          f'{logs.get("files") if logs.get("files") is not None else "—"} 个（最大 {logs.get("largest") or "—"}）'),
+        ("SPA 产物目录大小 / 页数", _spa_usage_txt()),
     ]
     return [(k, escape(str(v))) for k, v in raw]
 
@@ -2557,6 +2656,28 @@ def admin_cache_clean():
     if request.headers.get("Accept", "").find("application/json") >= 0:
         return jsonify({"ok": True, "tag": flow.tag, "deleted": deleted, "dir": flow.dir_name})
     return redirect(f"/admin/login?tab=dash&clean_done={flow.tag}&clean_n={deleted}")
+
+@console_bp.route("/admin/cache/clean_expired", methods=["POST"])
+def admin_cache_clean_expired():
+    """P1-3 按 mtime 清理单流程过期缓存页（>SPA_CACHE_KEEP_DAYS 天）：同 R-08 校验/锁/审计/JSON 口径。"""
+    if not is_admin_allowed():
+        _safe_record_denied("未登录")
+        return redirect("/admin/login")
+    tag = (request.form.get("tag") or "").strip()
+    token = (request.form.get("dir") or "").strip()
+    flow, real_dir, err = _resolve_flow_for_clean(tag, token)
+    if flow is None:
+        _record_ops_event("cache_expired_denied", False, err or "非法请求", tag=tag)
+        if request.headers.get("Accept", "").find("application/json") >= 0:
+            return jsonify({"ok": False, "error": err or "非法请求"}), 400
+        return redirect("/admin/login?tab=dash&exp_err=" + _url_quote(err or "非法请求"))
+    days = _config.SPA_CACHE_KEEP_DAYS
+    deleted = _clear_expired_flow_cache(real_dir, keep_days=days)
+    _record_ops_event("cache_expired_clean", True, f"dir={flow.dir_name} keep_days={days}",
+                      tag=flow.tag, deleted=deleted)
+    if request.headers.get("Accept", "").find("application/json") >= 0:
+        return jsonify({"ok": True, "tag": flow.tag, "deleted": deleted, "dir": flow.dir_name, "keep_days": days})
+    return redirect(f"/admin/login?tab=dash&exp_done={flow.tag}&exp_n={deleted}")
 
 @console_bp.route("/admin/services/try_run", methods=["POST"])
 def admin_services_try_run():
