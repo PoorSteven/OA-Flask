@@ -3357,4 +3357,121 @@ finally:
     _cc33._cache.update(_o33["cache"])
     _sh.rmtree(_p33, ignore_errors=True)
 
+print("\n[34] P1-2 告警未确认徽标（侧栏告警页签计数）")
+import re
+import auth_admin as _auth34
+_p34 = tempfile.mkdtemp(prefix="selftest-badge-")
+_o34 = {
+    "state": _notify.ALERT_STATE_FILE, "alerts": _notify.ALERTS_FILE,
+    "auth": _auth34.AUTH_LOG_FILE, "ops": _console.OPS_LOG_FILE,
+    "health": _probe.HEALTH_FILE,
+    "threshold": _notify._cfg.ALERT_FAIL_THRESHOLD,
+    "cooldown": _notify._cfg.ALERT_COOLDOWN_SECONDS,
+    "recover": _notify._cfg.ALERT_RECOVER_THRESHOLD,
+    "notify_fn": _notify.notify_alert_event,
+}
+try:
+    _notify.ALERT_STATE_FILE = os.path.join(_p34, "alert_state.json")
+    _notify.ALERTS_FILE = os.path.join(_p34, "alerts.jsonl")
+    _auth34.AUTH_LOG_FILE = os.path.join(_p34, "admin_auth.jsonl")
+    _console.OPS_LOG_FILE = os.path.join(_p34, "admin_ops.jsonl")
+    _probe.HEALTH_FILE = os.path.join(_p34, "health.json")
+    _notify._cfg.ALERT_FAIL_THRESHOLD = 2
+    _notify._cfg.ALERT_COOLDOWN_SECONDS = 1800
+    _notify._cfg.ALERT_RECOVER_THRESHOLD = 2
+    _notify.notify_alert_event = lambda evt: True
+    _authz._login_state.clear()
+    _c34 = _app.test_client()
+    _c34.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+
+    # 无告警：徽标隐藏、计数 0
+    check("P1-2 无告警时 unacked_count=0", _notify.unacked_count() == 0, _notify.unacked_count())
+    _h34 = _c34.get("/admin/login?tab=dash").get_data(as_text=True)
+    check("P1-2 侧栏始终输出徽标节点（无告警 hidden）",
+          re.search(r'<span class="mi-badge" id="navAlertsBadge" title="0 条未确认告警" hidden>0</span>', _h34) is not None, "")
+    check("P1-2 /admin/console/data 带 unacked=0", _c34.get("/admin/console/data").get_json().get("unacked") == 0, "")
+
+    # 两个服务连续失败触发告警（未确认）
+    def _res34(fail_tags=()):
+        apis = {}
+        for tag in ("719", "720", "724"):
+            ok = tag not in fail_tags
+            apis[tag] = {"ok": ok, "ms": 1, "msg": "ok" if ok else "fail",
+                         "code": None if ok else 500, "stage": "" if ok else f"{tag}.probe", "name": tag}
+        return {"db": {"ok": True, "ms": 1, "msg": "db", "code": None, "stage": "", "detail": "", "name": ""},
+                "apis": apis}
+    _notify.evaluate_alerts(_res34())
+    _notify.evaluate_alerts(_res34(("724",)))
+    _notify.evaluate_alerts(_res34(("724",)))
+    check("P1-2 连续失败触发后 unacked_count=1", _notify.unacked_count() == 1, _notify.unacked_count())
+    check("P1-2 channel_status 带 unacked 字段", _notify.channel_status().get("unacked") == 1, "")
+    _h34 = _c34.get("/admin/login?tab=dash").get_data(as_text=True)
+    _m34 = re.search(r'<span class="mi-badge" id="navAlertsBadge"[^>]*>(\d+)</span>', _h34)
+    check("P1-2 侧栏告警页签显示未确认数 1（无 hidden）",
+          _m34 is not None and _m34.group(1) == "1" and 'id="navAlertsBadge" title="1 条未确认告警">' in _h34, _m34.group(1) if _m34 else None)
+    check("P1-2 徽标仅出现在告警页签（其他页签不带）",
+          _h34.count('id="navAlertsBadge"') == 1 and _c34.get("/admin/login?tab=alerts").get_data(as_text=True).count('id="navAlertsBadge"') == 1, "")
+    check("P1-2 /admin/console/data 带 unacked=1", _c34.get("/admin/console/data").get_json().get("unacked") == 1, "")
+    check("P1-2 大盘轮询脚本更新徽标并纳入签名",
+          "getElementById('navAlertsBadge')" in _h34 and "b.hidden=n<=0" in _h34, "")
+
+    # 再触发一个服务 → 计数 2
+    _notify.evaluate_alerts(_res34(("720", "724")))
+    _notify.evaluate_alerts(_res34(("720", "724")))
+    check("P1-2 第二个服务触发后 unacked_count=2", _notify.unacked_count() == 2, _notify.unacked_count())
+
+    # 确认一个服务 → 计数减 1
+    _c34.post("/admin/alerts/ack", data={"service": "724", "operator": "自检员"})
+    check("P1-2 确认 724 后 unacked_count=1", _notify.unacked_count() == 1, _notify.unacked_count())
+    _h34 = _c34.get("/admin/login?tab=alerts").get_data(as_text=True)
+    check("P1-2 确认后页面徽标显示 1",
+          'id="navAlertsBadge" title="1 条未确认告警">1</span>' in _h34, "")
+    # 确认幂等：再次确认不改变计数
+    _c34.post("/admin/alerts/ack", data={"service": "724", "operator": "自检员"})
+    check("P1-2 重复确认不改变 unacked_count", _notify.unacked_count() == 1, _notify.unacked_count())
+
+    # 恢复告警 → 计数归零，徽标隐藏
+    for _ in range(2):
+        _notify.evaluate_alerts(_res34())
+    check("P1-2 全部恢复后 unacked_count=0", _notify.unacked_count() == 0, _notify.unacked_count())
+    _h34 = _c34.get("/admin/login?tab=dash").get_data(as_text=True)
+    check("P1-2 计数归零后徽标带 hidden",
+          re.search(r'<span class="mi-badge" id="navAlertsBadge"[^>]*hidden[^>]*>', _h34) is not None, "")
+    check("P1-2 /admin/console/data 带 unacked=0（恢复后）", _c34.get("/admin/console/data").get_json().get("unacked") == 0, "")
+
+    # 已确认但未恢复：alerting=True 且 acked_at>0 → 不算未确认
+    _notify.evaluate_alerts(_res34(("719",)))
+    _notify.evaluate_alerts(_res34(("719",)))
+    _notify.evaluate_alerts(_res34(("719",)))
+    _notify.ack_alert("719", "自检员")
+    check("P1-2 已确认未恢复不计入 unacked", _notify.unacked_count() == 0
+          and bool((_notify.load_state().get("services") or {}).get("719", {}).get("alerting")), "")
+
+    # 上限显示：超过 99 显示 99+
+    _st34 = _notify.load_state()
+    _st34["services"] = {f"x{i}": {"alerting": True, "acked_at": 0} for i in range(120)}
+    with open(_notify.ALERT_STATE_FILE, "w", encoding="utf-8") as _f34:
+        json.dump(_st34, _f34)
+    _h34 = _c34.get("/admin/login?tab=dash").get_data(as_text=True)
+    check("P1-2 未确认超 99 显示 99+", 'id="navAlertsBadge" title="120 条未确认告警">99+</span>' in _h34, "")
+    # 侧栏徽标渲染异常不影响页面
+    _o_un34 = _notify.unacked_count
+    _notify.unacked_count = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    try:
+        _r34 = _c34.get("/admin/login?tab=dash")
+        check("P1-2 unacked_count 异常时页面仍 200", _r34.status_code == 200, _r34.status_code)
+    finally:
+        _notify.unacked_count = _o_un34
+finally:
+    _notify.notify_alert_event = _o34["notify_fn"]
+    _notify.ALERT_STATE_FILE = _o34["state"]
+    _notify.ALERTS_FILE = _o34["alerts"]
+    _auth34.AUTH_LOG_FILE = _o34["auth"]
+    _console.OPS_LOG_FILE = _o34["ops"]
+    _probe.HEALTH_FILE = _o34["health"]
+    _notify._cfg.ALERT_FAIL_THRESHOLD = _o34["threshold"]
+    _notify._cfg.ALERT_COOLDOWN_SECONDS = _o34["cooldown"]
+    _notify._cfg.ALERT_RECOVER_THRESHOLD = _o34["recover"]
+    _sh.rmtree(_p34, ignore_errors=True)
+
 print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))

@@ -626,9 +626,16 @@ def _build_dashboard_data() -> dict:
     except Exception:
         gen_total, gen_failed = {}, {}
 
+    try:
+        import notify as _n2
+        _unacked = _n2.unacked_count()
+    except Exception:
+        _unacked = 0
+
     return {
         "version": APP_VERSION,
         "git_commit": APP_GIT_COMMIT,
+        "unacked": _unacked,
         "uptime_seconds": int(time.time() - _process_start_ts()),
         "uptime_text": _fmt_uptime(time.time() - _process_start_ts()),
         "checked_at": health.get("checked_at") or "尚未检测",
@@ -818,7 +825,10 @@ a:hover{color:var(--primary-hover)}
 .logo-badge{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;flex:0 0 32px;border-radius:9px;font:800 12px/1 var(--mono);letter-spacing:.5px;color:#fff;background:linear-gradient(135deg,#2563eb,#38bdf8)}
 .logo-text{font-weight:700;font-size:15px;color:var(--tx)}
 .menu-list{display:flex;flex-direction:column;gap:4px;padding:12px 10px;flex:1}
-.menu-item{display:flex;align-items:center;gap:11px;padding:9px 12px;border-radius:7px;color:var(--tx2);font-size:14px;font-weight:500;transition:background .15s,color .15s;white-space:nowrap;overflow:hidden}
+.menu-item{position:relative;display:flex;align-items:center;gap:11px;padding:9px 12px;border-radius:7px;color:var(--tx2);font-size:14px;font-weight:500;transition:background .15s,color .15s;white-space:nowrap;overflow:hidden}
+.mi-badge{margin-left:auto;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--bad);color:#fff;font-size:11px;font-weight:700;line-height:1;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto}
+.mi-badge[hidden]{display:none}
+.collapsed .mi-badge{display:none}
 .menu-item svg{flex:0 0 16px}
 .menu-item:hover{background:var(--surface-2);color:var(--tx)}
 .menu-item.on{background:var(--primary-soft);color:var(--primary);font-weight:600}
@@ -1023,10 +1033,18 @@ _NAV_ICONS = {
 def _shell_html(active: str, body: str, script: str = "") -> str:
     """统一后台外壳（R-12）：顶栏 + 左侧可折叠导航（全部指向 /admin/login?tab=*），浅/深双主题。"""
     logged = is_authenticated()
+    try:
+        import notify as _n
+        _unacked = _n.unacked_count()
+    except Exception:
+        _unacked = 0
+    _badge = (f'<span class="mi-badge" id="navAlertsBadge" title="{_unacked} 条未确认告警"'
+              + (' hidden' if _unacked <= 0 else '') + f'>{_unacked if _unacked < 100 else "99+"}</span>')
     nav_items = "".join(
         f'<a class="menu-item{" on" if t == active else ""}" href="/admin/login?tab={t}" title="{_TAB_LABEL[t]}"'
         + (' aria-current="page"' if t == active else "")
-        + f'>{_NAV_ICONS[t]}<span class="mi-label">{_TAB_LABEL[t]}</span></a>'
+        + f'>{_NAV_ICONS[t]}<span class="mi-label">{_TAB_LABEL[t]}</span>'
+        + (_badge if t == "alerts" else "") + '</a>'
         for t in TABS
     )
     user_html = (
@@ -1330,6 +1348,8 @@ setInterval(function(){
   if(_busy)return;
   fetch('/admin/console/data',{headers:{'Accept':'application/json'}}).then(function(r){return r.ok?r.json():null;}).then(function(d){
     if(!d)return;
+    var b=document.getElementById('navAlertsBadge');
+    if(b){var n=d.unacked||0;b.textContent=n<100?String(n):'99+';b.title=n+' 条未确认告警';b.hidden=n<=0;}
     var s=JSON.stringify({t:d.totals24h,g:(d.daily||[]).map(function(x){return x.ok+x.fail}),u:d.uptime_text,c:d.checked_at,y:(d.system||{}).levels});
     if(_sig&&s!==_sig){_swap(s);}
     else{_sig=s;_stamp();}

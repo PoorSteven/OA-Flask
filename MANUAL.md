@@ -66,7 +66,7 @@ OA-Flask/
 ├── auth_admin.py              后台登录中心：统一登录/登出/改 Token/登录审计（/admin/login）
 ├── console_admin.py           统一后台 /admin/login 渲染（登录卡 + 大盘/服务目录/日志审计/系统设置）与只读聚合
 ├── probe.py                   健康探针：数据库 + 四个流程跑真实查询，结果落盘 health.json
-├── selftest.py                647 项逻辑自检，不连库，含健康端点/追踪断言
+├── selftest.py                666 项逻辑自检，不连库，含健康端点/追踪断言
 ├── db_check.py                数据库连通性诊断，把错误码翻译成处置步骤
 ├── requirements.txt           5 个依赖
 ├── .env.example               环境变量模板 + OA 对接说明
@@ -385,7 +385,7 @@ url  = /spa/H5/{dir}/{requestid}.html?e={exp}&s={sig}  # TTL>0
 | 告警 | `GET /admin/login?tab=alerts`、`POST /admin/alerts/test`、`POST /admin/alerts/ack`、`POST /admin/alerts/mute` | 告警通道状态（已启用/未配置 + 上次发送结果 + 规则阈值）、「发送测试消息」按钮（`EXIT_OA_MSG_ENABLED=0` 时只记日志不发网络）、最近 50 条告警记录（可按服务/事件筛选，含触发/冷却/恢复/人工确认），未配齐时页面给 `.env` 引导；写操作守登录，审计入 `admin_auth.jsonl`（alert_test / alert_ack）。**告警静默窗口**：大盘顶栏与告警页提供静默表单（时长下拉 30 分钟 / 1 小时 / 2 小时 + 原因输入框 `reason`，选填 ≤100 字 +「开启静默」）与「取消静默」（`POST /admin/alerts/mute`，静默状态存 `logs/alert_state.json` 的 `mute` 字段，1~1440 分钟），静默中回显到期时间/剩余/操作人/原因，窗口内告警事件照常记录与推进状态机但不发 OA 消息（事件标 `muted=true`、表格显示「静默未发」），到期后故障仍在按冷却规则重新通知；审计 `alert_mute` |
 | 告警（OA 消息口径） | `.env`：`EXIT_OA_MSG_ENABLED=1`、`EXIT_OA_MSG_URL=http://<oa-host>:<port>`、`EXIT_OA_MSG_APPID`、`EXIT_OA_MSG_CODE`、`EXIT_OA_MSG_SENDER`、`EXIT_OA_MSG_RECEIVERS`（逗号分隔 userIdList）；可选 `EXIT_OA_MSG_TOKEN_URL`（空则用 URL 的 scheme://host:port）、`EXIT_OA_MSG_CPK`（空按 123）、`EXIT_OA_MSG_TIMEOUT`、`EXIT_OA_MSG_TOKEN_TTL` | 泛微 E9 官方链路：`POST /api/ec/dev/auth/regist`（appid+cpk → spk+secrit）→ `POST /api/ec/dev/auth/applytoken`（appid+time+secret=RSA(spk,secrit) → token，进程内缓存）→ `POST /api/ec/dev/message/sendCustomMessageSingle`（头 appid/token/skipsession=1，form 体 code/userIdList/creater/title/context）。OA 侧配置位置：**后台 → 应用中心 → 消息中心 → 消息类型设置**（`MainMenuInfo.id=15003`，父级 `10004 /middlecenter/AppIndex.jsp`，`relatedModuleId=28`=`应用中心`；子菜单含消息中心配置/提醒设置维护/消息订阅设置/订阅日志/推送日志/广播类型）。**不在「集成中心 → 功能集成」**（那十二项都不用于普通消息推送），若菜单不可见查 `SystemRights` 消息权限项（2377/2378/2379/2380/2382）。两项前置缺一不可：APPID 须已在 `ECOLOGY_BIZ_EC`（否则 regist 报「注册失败没有在找到正确的APPID」）；消息来源 code 须已在 `ECOLOGY_MESSAGE_TYPE`（否则报「无法找到自定义消息来源,请检查配置」），建好后仿 `ISDEFAULT='n'` 行补 `ECOLOGY_MESSAGE_CONFIG(userid=-1, enable='y', enabletray='y', hasdetail='n', detatilType='1')`。传接口的是对外 `typecode`（未必等于内部 `id`）。发送后先落 `ECOLOGY_MESSAGE_LOG`（`state=0` 待消费），由 OA 消费进程写入 `ECOLOGY_MESSAGE_INFO` 才在消息中心可见——若 LOG 有记录而 INFO 无，需 OA 管理员查消费任务是否存活。依赖 `rsa`（已在 requirements.txt） |
 | 系统设置 | `GET /admin/login?tab=settings`、`POST /admin/change-token` | 修改后台口令：必须已登录且额外校验**旧口令**；新口令 ≥8 位、两次一致。写回 `.env` + 热更新进程内口令 + 轮换 `SECRET_KEY` → 全部旧会话签名失效；错误时复用统一外壳带红条提示（401/400/500） |
-| 大盘数据 | `GET /admin/console/data` | 大盘 JSON（30 秒刷新比对用，非导航地址；登录守卫同页面），含 `services / totals24h / hourly / errors / events` |
+| 大盘数据 | `GET /admin/console/data` | 大盘 JSON（30 秒刷新比对用，非导航地址；登录守卫同页面），含 `services / totals24h / hourly / daily / errors / events / history / system / unacked`；`unacked` 为未确认告警数（`alerting=True` 且 `acked_at=0` 的服务数），侧栏「告警」页签的红点徽标 `#navAlertsBadge` 用它刷新（0 时隐藏，>99 显示 99+） |
 | 大盘片段 | `GET /admin/login?tab=dash&frag=1` | 只返回 `#dashRoot` 内部 HTML（无外壳/无脚本），供 30 秒异步局部替换；守卫同页面，未登录仍给登录卡 |
 
 守卫统一走 `auth_admin.is_admin_allowed()`（已登录 或 内网直通且未强制登录）：`GET /admin/login` 未通过时直接渲染登录卡；`/admin/console/data` 等机器接口走 `require_admin()` 302 回 `/admin/login?next=...`（回跳白名单只允许站内 `/admin/*`，防开放重定向）。
@@ -705,7 +705,7 @@ rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html
 pip install -r requirements.txt
 cp .env.example .env          # 填 OA_DB_PASSWORD
 python db_check.py            # 配置 / 端口 / 认证 / 目标库四步逐项验证
-python selftest.py            # 647 项逻辑自检，不连库（签名/缓存/取参/模板注入/CORS/错误码/健康端点）
+python selftest.py            # 666 项逻辑自检，不连库（签名/缓存/取参/模板注入/CORS/错误码/健康端点）
 python app.py                 # 默认 127.0.0.1:5000（仅本机）；要让同网段手机访问才设 EXIT_DEV_HOST=0.0.0.0
 ```
 
@@ -813,7 +813,7 @@ bash reload.sh
 ### 11.7 上线前自检
 
 ```bash
-python selftest.py                    # 期望：全部通过（647 项）
+python selftest.py                    # 期望：全部通过（666 项）
 
 # 真实单号生成
 curl -s -X POST http://127.0.0.1:5000/api/exit-permit/build-by-req \

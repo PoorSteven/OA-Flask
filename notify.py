@@ -766,6 +766,14 @@ def ack_alert(service: str, operator: str = "", event: str = "") -> tuple:
         return True, "已确认"
 
 
+def unacked_count() -> int:
+    """未确认告警数：处于 alerting 且尚未人工确认（acked_at=0）的服务数。"""
+    state = load_state()
+    svcs = state.get("services") if isinstance(state.get("services"), dict) else {}
+    return sum(1 for v in svcs.values()
+               if isinstance(v, dict) and v.get("alerting") and not v.get("acked_at"))
+
+
 def channel_status() -> dict:
     """后台顶部通道状态：是否启用、是否配齐、接收人数、上次发送结果、状态机摘要。"""
     o = _oa()
@@ -789,4 +797,5 @@ def channel_status() -> dict:
         "cooldown": int(_cfg.ALERT_COOLDOWN_SECONDS),
         "updated_at": state.get("updated_at") or "",
         "mute": get_mute(),
+        "unacked": unacked_count(),
     }
