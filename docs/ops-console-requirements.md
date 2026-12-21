@@ -124,6 +124,7 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
    - 已告警状态下连续成功 ≥ `EXIT_ALERT_RECOVER_THRESHOLD`（默认 2）→ 发送恢复通知；
    - 同一服务冷却期 `EXIT_ALERT_COOLDOWN_SECONDS`（默认 1800 秒）内不重复发送告警（状态仍记录）；
    - 失败但未达阈值不发送（记入状态文件，便于排查偶发抖动）。
+   - **告警静默窗口（P0-1，维护/发版免打扰）**：`notify.set_mute(minutes 1~1440, operator, reason)` / `clear_mute(operator)` / `get_mute()`，状态存 `logs/alert_state.json` 的 `mute` 字段（不改 `console_config.json`）。窗口内 `trigger/recover` 事件照常写 `alerts.jsonl`、状态机照常推进（`alerting`/`fired_at` 照常变），只是不调用通知通道，事件标 `muted=True, notified=False`；窗口到期后故障仍在则按冷却规则重新触发通知。后台入口：大盘顶栏与告警页的「静默 30 分钟 / 1 小时 / 2 小时 / 取消静默」（`POST /admin/alerts/mute`，守登录 + 同源校验，审计 `alert_mute`）。
 3. 状态持久化到 `logs/alert_state.json`（每个服务：`fail_streak`、`ok_streak`、`alerting`、`fired_at`、`last_notified_at`）；告警历史追加到 `logs/alerts.jsonl`（字段：`ts/service/tag/event(trigger|recover|silence|ack)/ok/ms/code/stage/detail/notified`），滚动上限同类日志做法。
 4. 后台新增「告警」页签（`/admin/login?tab=alerts`，第五个页签，沿用现有深色科技风页签样式）：
    - 顶部显示告警通道状态（已启用/未配置/上次发送结果）；
@@ -179,7 +180,7 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 **现状问题**：`_build_dashboard_data()` 已算出 `probe_fresh`（约 186、233 行），渲染层未使用；探针停了页面仍显示旧绿。
 
 **功能描述**
-1. 大盘顶部在 `not data["probe_fresh"]` 时显示黄色警示条：`探针数据已过期 N 分钟（上次检测 hh:mm）`，并附「立即检测」链接（`?tab=logs&probe=1`）。
+1. 大盘顶部在 `not data["probe_fresh"]` 时显示黄色警示条：`探针数据已过期 N 分钟（上次检测 hh:mm）`，并附「立即检测」链接（`?tab=dash&probe=1`，手动同步跑一轮探针后回大盘）。
 2. 下次检测后自动消失。
 
 **落点文件**：`console_admin.py`（约 3 行 + 1 条 CSS）。
@@ -488,7 +489,13 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 | M6 | R-16 配置存储 + R-13 巡检配置 + R-14 消息模板（1.8d） | 次数/时间点/巡检项/模板可保存即时生效、非法输入 400、恢复默认与审计通过｜**已完成**：R-16 19 条 + R-13 40 条 + R-14 29 条，全量 471 PASS |
 | M7 ✅ 已完成 | R-15 服务器运行状态看板（0.8d） | 大盘与设置页显示 CPU/内存/磁盘/进程，Windows 与 Linux 各手测一次；selftest [29] 39 条，全量 510 PASS |
 
-每阶段结束统一跑：`python -m compileall -q app.py auth_admin.py console_admin.py probe.py notify.py sysmon.py` + `python selftest.py` 全过（当前 510 PASS / 0 FAIL） + `python probe.py`，并提交一次 git（一次提交一件事）。
+每阶段结束统一跑：`python -m compileall -q app.py auth_admin.py console_admin.py probe.py notify.py sysmon.py` + `python selftest.py` 全过（当前 644 PASS / 0 FAIL） + `python probe.py`，并提交一次 git（一次提交一件事）。
+
+**后续增强（M8，已完成）**：P0-1 告警静默窗口（维护/发版免打扰）+ P0-2 大盘「立即检测」（`?tab=dash&probe=1` 同步跑一轮探针）。selftest [31] 39 条，全量 601 PASS。
+
+**后续增强（M9，已完成）**：P0-3 多时间窗趋势（大盘趋势卡在「24 小时 / 7 天」间切换，`?tab=dash&trend=7d`）。日汇总按自然日分桶落 `logs/daily_stats.json`（120s 缓存，当日切换/过期自动重算），数据来源 `logger_admin.aggregate_logs_since(include_archives=True)` 连轮转归档一起读；`/admin/console/data` 增 `daily` 字段。selftest [32] 26 条，全量 627 PASS。
+
+**后续增强（M10，已完成）**：P1-1 服务目录配置视图。`/admin/login?tab=services` 从六列表格改为每流程一张卡片（主表 / build 路由 / 缓存目录与 URL 前缀 / 落盘目录 / 当前探针状态 / 近 24h 成功率 / 缓存页数 / 查看该接口日志），卡片内联表单可改 `display_name`、`slow_ms`、`note`、`enabled_check`、`enabled_alert`、`in_daily_summary`；保存复用 `POST /admin/alerts/patrol/services`（表单隐藏 `next=services` 时回服务目录页并带成功/失败横幅，`Accept: application/json` 返回 `{ok,msg,service}`）。巡检配置页 5 张服务卡保留（两处可编辑同一份 `services` 分区，审计均记 `config_save section=services`）。大盘服务卡 `name` 优先取 `display_name`。selftest [33] 17 条，全量 644 PASS。
 
 **上线验收（人工）**：
 1. `.env` 填泛微接口参数，后台点「发送测试消息」，运维本人 OA 收到；
@@ -520,6 +527,9 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 | R-13（已完成） | `console_admin.py`（`_render_patrol`、`admin_patrol_*`）、`probe.py`（`_svc_cfg`/`_apply_conf`/`_disabled_result`/`_patrol_times`）、`notify.py`（`_alert_svc_cfg`/`_service_results`） | 路由 `/admin/alerts/patrol/{config,services,reset,import,export}`；子页 `?tab=alerts&sub=patrol`；去重键 `日期@时间点` | 页面与二级标签、计划校验 400、巡检项校验 400、停用项不跑探针且不告警、显示名/`slow_ms` 生效、多时间点日报去重与旧版兼容、恢复默认、导入导出、未登录/跨站守门（selftest [27] 40 条，全量 471 PASS） |
 | R-14（已完成） | `notify.py`（`_render_body`/`render_template`/`_tpl_body`/`_tpl_defaults`）、`console_admin.py`（`_render_templates`、`_tpl_preview`、`admin_templates_save`） | 路由 `/admin/alerts/templates/save`（`action=save/preview/reset`）；子页 `?tab=alerts&sub=templates` | 默认五模板渲染回归、未知变量原样保留、`detail` 截断 300 并去控制字符、自定义模板即时生效（测试/告警/摘要）、非法保存 400、预览不落盘不发送、逐模板恢复默认、损坏回落、未登录/跨站守门（selftest [28] 29 条，全量 471 PASS） |
 | R-15（已完成） | 新 `sysmon.py`（`collect`/`sample_*`/`append_metrics`/`read_metrics`）、`probe.py`（每轮追加趋势点 + `_evaluate_host_alerts`）、`notify.py`（`_service_results` 放行 `server`）、`console_admin.py`（`_system_data`/`_system_card_html`/`_system_trend_svg`/`_env_rows`） | 大盘「服务器状态（宿主机）」4 指标卡 + 24h 趋势 SVG；设置页「运行环境（只读）」；`/admin/console/data` 增 `system` | 阈值分级 59/60/80、磁盘剩余 <10% 标红、字段结构与类型、5s 缓存、`disk_usage` 桩数据、采集异常空结构且页面 200、`sys_metrics.jsonl` 2000 行截断与坏行跳过、`system` 无敏感字样、未登录数据接口 302、宿主机告警开关与 warn 级即告警/恢复（selftest [29] 39 条，全量 510 PASS） |
+| P0-1/P0-2（已完成） | `notify.py`（`get_mute`/`set_mute`/`clear_mute`、`_transition(muted=)`、`evaluate_alerts` 判窗口）、`console_admin.py`（`_dash_controls_html`、`admin_alerts_mute`、`_render_alerts` 静默区、`admin_login_page` 的 dash probe=1） | 路由 `POST /admin/alerts/mute`；状态 `alert_state.json.mute`；审计 `alert_mute` | 1~1440 分钟校验与非法入参不落盘、静默期内 trigger/recover 事件照常写但 `muted=True/notified=False` 且不调通知、状态机照常推进、到期后故障仍在重新 trigger 并通知、取消幂等、未登录 302、JSON 400/200、大盘与告警页静默控件、`tab=dash&probe=1` 触发 `get_health(force=True)` 且 frag=1 不重复、探针异常不影响渲染（selftest [31] 39 条，全量 601 PASS） |
+| P1-1（已完成） | `console_admin.py`（`_render_services`、`_SVC_STATE_LABEL`、`admin_patrol_services` 的 `next=services` 分支、`_render_login_or_shell` 透传 `msg/kind`、`_build_dashboard_data` 的 `display_name` 优先） | 服务目录卡片表单（隐藏 `next=services`）；保存路由 `POST /admin/alerts/patrol/services`；巡检配置页 5 卡保留 | 四流程各一张表单与六字段齐全、只读信息与日志入口保留、无试跑按钮、保存落盘与回显、非法 `slow_ms`/空名/未知键 400 且文件不变、审计 `config_save(services)`、JSON `{ok,msg,service}`、未登录 302 不落盘、巡检页 5 卡保留且保存仍回巡检页、大盘 `name` 取 `display_name`、`msg/kind` 透传（selftest [33] 17 条，全量 644 PASS） |
+| P0-3（已完成） | `logger_admin.py`（`_log_files`/`_iter_file_since`、`aggregate_logs_since(include_archives=)`）、`console_admin.py`（`_daily_buckets`/`_daily_stats`、`_trend_svg(aria=)`、大盘切换链接与轮询 `_tp`） | 大盘 `?tab=dash&trend=7d`；缓存 `logs/daily_stats.json`（120s TTL，gitignore）；`/admin/console/data` 增 `daily` | 7 天日桶最旧在左与超窗不入桶、归档文件合并读且坏行跳过、缓存落盘/TTL 命中/refresh 绕过/过期重算/坏缓存回落、`daily` 字段结构、默认 24h 与 trend=7d 切换、frag=1 保留 trend、轮询签名含 daily、零调用不除零（selftest [32] 26 条，全量 627 PASS） |
 | R-16（已完成） | `console_config.py` | `load_config`、`save_section`、`reset_section`、`export_config`、`import_config` | 白名单校验、原子写 + `.bak`、mtime 缓存、坏 JSON 回落、导入导出往返、审计 `config_save`/`config_reset`/`config_import`（selftest [26] 19 条，全量 402 PASS） |
 
 > 审计口径说明：R-13/R-14 全部写入统一走 `console_config`，审计事件为 `config_save`（带 `section=patrol|services|templates` 与 `keys`，不记模板正文）/ `config_reset`（单分区或逐模板恢复）/ `config_import`；不再单独建 `patrol_config`、`template_save/template_reset` 事件名。

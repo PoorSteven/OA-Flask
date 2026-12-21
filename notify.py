@@ -7,6 +7,8 @@
 - evaluate_alerts(result) -> None   由 probe.run_checks() 落盘后调用，推进状态机
 - read_alerts(limit, service, event) 后台告警页读历史（倒序）
 - ack_alert(service, operator)      人工确认一条告警（幂等）
+- get_mute() / set_mute(minutes, operator, reason) / clear_mute(operator)
+                                    告警静默窗口（存 alert_state.json 的 mute 字段，静默期内 trigger/recover 不发送、事件照常记录）
 - channel_status()                  后台告警页顶部通道状态
 - load_state() -> dict              当前状态（测试用）
 
@@ -533,12 +535,17 @@ def _make_event(service: str, name: str, r: dict, event: str, ts: str, detail: s
         "ts": ts, "service": service, "tag": name, "event": event,
         "ok": bool(r.get("ok")), "ms": r.get("ms"), "code": r.get("code"),
         "stage": r.get("stage"), "detail": detail or str(r.get("msg") or ""),
-        "notified": False, "acked": False, "operator": "",
+        "notified": False, "acked": False, "operator": "", "muted": False,
     }
 
 
-def _transition(state: dict, service: str, name: str, r: dict, now: float, ts: str) -> list:
-    """推进单个服务状态，返回待落盘的新事件列表（含 silence，已发通知的含 notified）。"""
+def _transition(state: dict, service: str, name: str, r: dict, now: float, ts: str,
+                muted: bool = False) -> list:
+    """推进单个服务状态，返回待落盘的新事件列表（含 silence，已发通知的含 notified）。
+
+    muted=True 时（P0-1 静默窗口内）：trigger/recover 事件照常落盘并推进状态机，
+    但不调用通知通道，事件标 muted=True、notified=False；窗口结束后故障仍在则按冷却规则重新触发通知。
+    """
     st = state.get(service)
     if not isinstance(st, dict):
         st = _default_server()
@@ -555,7 +562,11 @@ def _transition(state: dict, service: str, name: str, r: dict, now: float, ts: s
             st["last_event"] = "recover"
             st["last_detail"] = evt["detail"]
             st["acked_at"] = 0
-            evt["notified"] = bool(notify_alert_event(evt))
+            if muted:
+                evt["muted"] = True
+                evt["notified"] = False
+            else:
+                evt["notified"] = bool(notify_alert_event(evt))
             if evt["notified"]:
                 st["last_notified_at"] = int(now)
             events.append(evt)
@@ -582,7 +593,11 @@ def _transition(state: dict, service: str, name: str, r: dict, now: float, ts: s
     st["last_event"] = "trigger"
     st["last_detail"] = detail
     st["acked_at"] = 0
-    evt["notified"] = bool(notify_alert_event(evt))
+    if muted:
+        evt["muted"] = True
+        evt["notified"] = False
+    else:
+        evt["notified"] = bool(notify_alert_event(evt))
     if evt["notified"]:
         st["last_notified_at"] = int(now)
     events.append(evt)
@@ -603,9 +618,13 @@ def evaluate_alerts(result: dict) -> list:
             svcs = state["services"]
             now = time.time()
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                muted = float((state.get("mute") or {}).get("until") or 0) > now
+            except (AttributeError, TypeError, ValueError):
+                muted = False
             for service, name, r in _service_results(result):
                 try:
-                    events.extend(_transition(svcs, service, name, r, now, ts))
+                    events.extend(_transition(svcs, service, name, r, now, ts, muted=muted))
                 except Exception:
                     logger.exception("告警状态机处理 %s 失败", service)
             for evt in events:
@@ -615,6 +634,73 @@ def evaluate_alerts(result: dict) -> list:
     except Exception:
         logger.exception("evaluate_alerts 整体失败（不影响探针结果）")
     return events
+
+
+# ------------------------------------------------------------------ 告警静默窗口（P0-1）
+def get_mute(now: float | None = None) -> dict:
+    """当前静默窗口状态（存 alert_state.json 的 mute 字段）；无配置/坏数据返回 active=False，不抛。"""
+    now = time.time() if now is None else float(now)
+    m = load_state().get("mute")
+    if not isinstance(m, dict):
+        m = {}
+    try:
+        until = float(m.get("until") or 0)
+    except (TypeError, ValueError):
+        until = 0.0
+    active = until > now
+    left = int(until - now) if active else 0
+    left_text = (f"{left // 60} 分钟" if left >= 60 else (f"{left} 秒" if left > 0 else ""))
+    until_text = ""
+    if active:
+        until_text = str(m.get("until_text") or datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M:%S"))
+    return {
+        "active": active,
+        "until": until,
+        "until_text": until_text,
+        "minutes": int(m.get("minutes") or 0) if active else 0,
+        "left_seconds": left,
+        "left_text": left_text,
+        "reason": str(m.get("reason") or "") if active else "",
+        "operator": str(m.get("operator") or "") if active else "",
+        "set_at": str(m.get("set_at") or "") if active else "",
+    }
+
+
+def set_mute(minutes, operator: str = "", reason: str = "") -> tuple:
+    """开启告警静默窗口（1~1440 分钟）；返回 (ok, 说明)。"""
+    if isinstance(minutes, bool):
+        return False, "静默时长不合法"
+    try:
+        mins = int(minutes)
+    except (TypeError, ValueError):
+        return False, "静默时长不合法"
+    if not (1 <= mins <= 1440):
+        return False, "静默时长需为 1~1440 分钟"
+    with _LOCK:
+        state = load_state()
+        until = time.time() + mins * 60
+        until_text = datetime.fromtimestamp(until).strftime("%Y-%m-%d %H:%M:%S")
+        state["mute"] = {
+            "until": until, "until_text": until_text, "minutes": mins,
+            "reason": str(reason or "")[:100], "operator": operator or "后台操作员",
+            "set_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        _save_state(state)
+    return True, f"告警已静默 {mins} 分钟，至 {until_text}"
+
+
+def clear_mute(operator: str = "") -> tuple:
+    """取消静默（立即恢复告警通知）；返回 (ok, 说明)。"""
+    with _LOCK:
+        state = load_state()
+        m = state.get("mute")
+        try:
+            was_active = isinstance(m, dict) and float(m.get("until") or 0) > time.time()
+        except (TypeError, ValueError):
+            was_active = False
+        state.pop("mute", None)
+        _save_state(state)
+    return True, ("已取消告警静默，后续告警恢复正常发送" if was_active else "当前没有生效中的静默窗口")
 
 
 # ------------------------------------------------------------------ 后台读/操作
@@ -702,4 +788,5 @@ def channel_status() -> dict:
         "recover_threshold": int(_cfg.ALERT_RECOVER_THRESHOLD),
         "cooldown": int(_cfg.ALERT_COOLDOWN_SECONDS),
         "updated_at": state.get("updated_at") or "",
+        "mute": get_mute(),
     }

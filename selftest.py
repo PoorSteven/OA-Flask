@@ -701,7 +701,7 @@ check("console/data 带 hourly/errors/events 三个大盘字段", len(_j.get("ho
 
 # R-04 探针过期黄条：过期显示（含过期分钟与立即检测入口），新鲜时不显示
 _b_stale = _console._stale_banner({"probe_fresh": False, "probe_age_minutes": 187, "checked_at": "2026-12-17 06:00:00"})
-check("R-04 过期黄条含过期分钟与立即检测入口", "已过期 187 分钟" in _b_stale and "tab=logs&probe=1" in _b_stale, _b_stale[:60])
+check("R-04 过期黄条含过期分钟与立即检测入口（指向大盘手动检测）", "已过期 187 分钟" in _b_stale and "tab=dash&probe=1" in _b_stale, _b_stale[:60])
 check("R-04 新鲜时不渲染黄条", _console._stale_banner({"probe_fresh": True, "checked_at": "x"}) == "")
 check("R-04 从未检测时提示尚未检测", "尚未检测" in _console._stale_banner({"probe_fresh": False, "probe_age_minutes": None}))
 
@@ -2932,5 +2932,414 @@ finally:
     _notify._cfg.OA_MSG.clear()
     _notify._cfg.OA_MSG.update(_o30["oa"])
     _sh.rmtree(_p30, ignore_errors=True)
+
+print("\n[31] P0-1 告警静默窗口 + P0-2 大盘立即检测")
+_p31 = tempfile.mkdtemp(prefix="selftest-mute-")
+_o31 = {
+    "state": _notify.ALERT_STATE_FILE, "alerts": _notify.ALERTS_FILE,
+    "notify_log": _notify.NOTIFY_LOG_FILE, "ops": _console.OPS_LOG_FILE,
+    "cfg": _cc.CONFIG_FILE, "bak": _cc.BAK_FILE,
+    "cc_cache": dict(_cc._cache), "cc_loaded": getattr(_cc, "_loaded", None),
+    "threshold": _notify._cfg.ALERT_FAIL_THRESHOLD,
+    "cooldown": _notify._cfg.ALERT_COOLDOWN_SECONDS,
+    "recover": _notify._cfg.ALERT_RECOVER_THRESHOLD,
+    "oa": dict(_notify._cfg.OA_MSG),
+    "notify_fn": _notify.notify_alert_event,
+    "get_health": _console.get_health,
+}
+_notify.ALERT_STATE_FILE = os.path.join(_p31, "alert_state.json")
+_notify.ALERTS_FILE = os.path.join(_p31, "alerts.jsonl")
+_notify.NOTIFY_LOG_FILE = os.path.join(_p31, "notify.jsonl")
+_console.OPS_LOG_FILE = os.path.join(_p31, "admin_ops.jsonl")
+_cc.CONFIG_FILE = os.path.join(_p31, "console_config.json")
+_cc.BAK_FILE = os.path.join(_p31, "console_config.bak.json")
+_cc._cache.clear()
+_notify._cfg.ALERT_FAIL_THRESHOLD = 2
+_notify._cfg.ALERT_RECOVER_THRESHOLD = 2
+_notify._cfg.ALERT_COOLDOWN_SECONDS = 1800
+_sent31 = []
+_notify.notify_alert_event = lambda evt: (_sent31.append(evt), True)[1]
+
+
+def _res31(ok724=True):
+    return {"db": {"ok": True, "ms": 1, "msg": "db", "code": None, "stage": "", "detail": "", "name": ""},
+            "apis": {"719": {"ok": True, "ms": 1, "msg": "ok", "code": None, "stage": "", "name": "出门证"},
+                     "720": {"ok": True, "ms": 1, "msg": "ok", "code": None, "stage": "", "name": "临时出门证"},
+                     "724": {"ok": ok724, "ms": 2, "msg": "ok" if ok724 else "fail",
+                             "code": None if ok724 else 207, "stage": "" if ok724 else "724.probe",
+                             "name": "内部物资出门证"}}}
+
+
+try:
+    # ---- 静默窗口参数校验与持久化
+    for _bad in (0, -5, 1441, "abc", True, None):
+        _ok31, _why31 = _notify.set_mute(_bad, operator="自检员")
+        check(f"静默时长非法被拒（{_bad!r}）", _ok31 is False and "静默" in _why31, _why31)
+    check("非法入参不写状态文件（get_mute 仍 active=False）", _notify.get_mute()["active"] is False, _notify.get_mute())
+    _ok31, _msg31 = _notify.set_mute(30, operator="张三", reason="发布窗口")
+    _m31 = _notify.get_mute()
+    check("set_mute(30) 成功并持久化到 alert_state.json",
+          _ok31 is True and "30 分钟" in _msg31 and _m31["active"] is True and _m31["minutes"] == 30
+          and _m31["operator"] == "张三" and _m31["reason"] == "发布窗口"
+          and bool(_m31["until_text"]) and _m31["left_seconds"] > 0, _m31)
+    check("mute 字段落在 alert_state.json 且不改 console_config.json",
+          isinstance(_notify.load_state().get("mute"), dict) and not os.path.exists(_cc.CONFIG_FILE), "")
+    check("channel_status 带 mute 状态", _notify.channel_status().get("mute", {}).get("active") is True, "")
+
+    # ---- 静默期内：事件照常落盘 + 状态机照常推进，但不发通知
+    _notify.evaluate_alerts(_res31(ok724=False))
+    _e31a = _notify.evaluate_alerts(_res31(ok724=False))
+    _t31 = [e for e in _e31a if e["event"] == "trigger"]
+    check("静默期内连续失败仍产生 trigger 事件（muted=True / notified=False）",
+          len(_t31) == 1 and _t31[0]["service"] == "724" and _t31[0]["muted"] is True
+          and _t31[0]["notified"] is False, _t31)
+    check("静默期内 trigger 不调用通知通道", len(_sent31) == 0, len(_sent31))
+    _s31 = (_notify.load_state().get("services") or {}).get("724") or {}
+    check("静默期内状态机照常推进（alerting=True, fired_at>0, 不写 last_notified_at）",
+          _s31.get("alerting") is True and _s31.get("fired_at") and not _s31.get("last_notified_at"), _s31)
+    _e31b = _notify.evaluate_alerts(_res31(ok724=False))
+    check("静默期内冷却期仍只记 silence 不重复 trigger",
+          any(e["event"] == "silence" for e in _e31b) and not any(e["event"] == "trigger" for e in _e31b), _e31b)
+    _notify.evaluate_alerts(_res31(ok724=True))
+    _e31c = _notify.evaluate_alerts(_res31(ok724=True))
+    _r31 = [e for e in _e31c if e["event"] == "recover"]
+    check("静默期内恢复事件也不发通知（muted=True, notified=False）",
+          len(_r31) == 1 and _r31[0]["muted"] is True and _r31[0]["notified"] is False and len(_sent31) == 0, _r31)
+    check("静默期内恢复后状态照常复位 alerting=False",
+          ((_notify.load_state().get("services") or {}).get("724") or {}).get("alerting") is False, "")
+    with open(_notify.ALERTS_FILE, encoding="utf-8") as _f31:
+        _ev31 = [json.loads(x) for x in _f31 if x.strip()]
+    check("alerts.jsonl 落盘事件带 muted 字段且区分已通知/静默未发",
+          any(e.get("muted") is True and e.get("notified") is False for e in _ev31)
+          and all("muted" in e for e in _ev31), _ev31[-1])
+
+    # ---- 窗口到期：故障仍在则按冷却规则重新发通知
+    _st31 = _notify.load_state()
+    _st31["mute"] = {"until": time.time() - 5, "until_text": "2000-01-01 00:00:00", "minutes": 30,
+                     "reason": "已过期", "operator": "张三", "set_at": "2000-01-01 00:00:00"}
+    _notify._save_state(_st31)
+    check("窗口到期后 get_mute 自动判为未生效", _notify.get_mute()["active"] is False, _notify.get_mute())
+    _notify.evaluate_alerts(_res31(ok724=False))
+    _e31d = _notify.evaluate_alerts(_res31(ok724=False))
+    _t31d = [e for e in _e31d if e["event"] == "trigger"]
+    check("窗口到期后故障仍在重新 trigger 并发通知",
+          len(_t31d) == 1 and _t31d[0]["muted"] is False and _t31d[0]["notified"] is True
+          and len(_sent31) == 1, (_t31d, len(_sent31)))
+
+    # ---- 取消静默（幂等）
+    _notify.set_mute(60, operator="李四")
+    _ok31c, _msg31c = _notify.clear_mute(operator="李四")
+    check("clear_mute 取消生效中的静默", _ok31c is True and "已取消" in _msg31c
+          and _notify.get_mute()["active"] is False and "mute" not in _notify.load_state(), _msg31c)
+    _ok31c2, _msg31c2 = _notify.clear_mute(operator="李四")
+    check("clear_mute 幂等（无静默窗口时说明原因）",
+          _ok31c2 is True and "没有生效中" in _msg31c2, _msg31c2)
+
+    # ---- 路由 /admin/alerts/mute：未登录挡回、登录后 mute/cancel 生效并写审计
+    _authz._login_state.clear()
+    _c31n = _app.test_client()
+    _r = _c31n.post("/admin/alerts/mute", data={"action": "mute", "minutes": "30"}, follow_redirects=False)
+    check("未登录 POST /admin/alerts/mute 302 回登录",
+          _r.status_code == 302 and "/admin/login" in (_r.headers.get("Location") or ""), _r.status_code)
+    check("未登录请求不改静默状态", _notify.get_mute()["active"] is False, _notify.get_mute())
+    _c31 = _app.test_client()
+    _c31.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _r = _c31.post("/admin/alerts/mute", data={"action": "mute", "minutes": "60", "next": "dash",
+                                               "reason": "发版"}, follow_redirects=False)
+    check("登录后 POST mute 302 回大盘且静默生效",
+          _r.status_code == 302 and (_r.headers.get("Location") or "").endswith("/admin/login?tab=dash")
+          and _notify.get_mute()["active"] is True and _notify.get_mute()["minutes"] == 60
+          and _notify.get_mute()["reason"] == "发版", (_r.status_code, _notify.get_mute()))
+    with open(_console.OPS_LOG_FILE, encoding="utf-8") as _f31:
+        _ops31 = [json.loads(x) for x in _f31 if x.strip()]
+    check("静默操作写运维审计 alert_mute",
+          any(a.get("event") == "alert_mute" and a.get("ok") is True and "60" in str(a.get("detail"))
+              for a in _ops31), _ops31[-1:])
+    check("审计事件表收录 alert_mute 文案", _console._AUDIT_EVENT_LABEL.get("alert_mute") == "告警静默窗口", "")
+    _r = _c31.post("/admin/alerts/mute", data={"action": "mute", "minutes": "0", "next": "alerts"},
+                   headers={"Accept": "application/json"}, follow_redirects=False)
+    check("非法时长走 JSON 返回 400 且 ok=False",
+          _r.status_code == 400 and (_r.get_json() or {}).get("ok") is False, _r.status_code)
+    _r = _c31.post("/admin/alerts/mute", data={"action": "cancel", "next": "alerts"},
+                   headers={"Accept": "application/json"}, follow_redirects=False)
+    _j31 = _r.get_json() or {}
+    check("JSON 取消静默 200 且返回 mute.active=False",
+          _r.status_code == 200 and _j31.get("ok") is True and (_j31.get("mute") or {}).get("active") is False, _j31)
+
+    # ---- 页面渲染：大盘顶栏与告警页的静默控件 / 立即检测
+    _r = _c31.get("/admin/login?tab=dash")
+    _h31 = _r.get_data(as_text=True)
+    check("大盘顶栏含「立即检测」与三个静默按钮",
+          _r.status_code == 200 and "/admin/login?tab=dash&probe=1" in _h31
+          and 'action="/admin/alerts/mute"' in _h31 and "静默 30 分钟" in _h31
+          and "静默 1 小时" in _h31 and "静默 2 小时" in _h31, "")
+    check("大盘 frag=1 片段同样带控制条", "静默 30 分钟" in _c31.get("/admin/login?tab=dash&frag=1").get_data(as_text=True), "")
+    _notify.set_mute(30, operator="张三", reason="维护")
+    _r = _c31.get("/admin/login?tab=dash")
+    _h31m = _r.get_data(as_text=True)
+    check("静默中大盘显示标签/到期时间/剩余/操作人/原因与取消按钮",
+          "告警静默中" in _h31m and "取消静默" in _h31m and "张三" in _h31m and "维护" in _h31m
+          and "剩余" in _h31m and "静默 30 分钟" not in _h31m, "")
+    _r = _c31.get("/admin/login?tab=alerts")
+    _h31a = _r.get_data(as_text=True)
+    check("告警页静默中显示状态与取消按钮", _r.status_code == 200 and "告警静默中" in _h31a
+          and "取消静默" in _h31a, _r.status_code)
+    check("告警表格对静默事件显示「静默未发」", "静默未发" in _h31a, "")
+    _notify.clear_mute()
+    _h31a2 = _c31.get("/admin/login?tab=alerts").get_data(as_text=True)
+    check("告警页未静默时显示三个静默按钮",
+          all(t in _h31a2 for t in ("静默 30 分钟", "静默 1 小时", "静默 2 小时"))
+          and 'action="/admin/alerts/mute"' in _h31a2, "")
+
+    # ---- P0-2 大盘立即检测：只有 tab=dash&probe=1 且非 frag 才强制跑一轮
+    _gh_calls = []
+    _console.get_health = lambda force=False: (_gh_calls.append(force), {"checked_at": "2026-12-17 09:00:00",
+                                                                         "all_ok": True, "db": {}, "apis": {}})[1]
+    _c31.get("/admin/login?tab=dash")
+    check("普通打开大盘不触发强制检测", _gh_calls == [], _gh_calls)
+    _c31.get("/admin/login?tab=dash&frag=1")
+    check("frag=1 片段请求不触发强制检测", _gh_calls == [], _gh_calls)
+    _r = _c31.get("/admin/login?tab=dash&probe=1")
+    check("tab=dash&probe=1 触发一次 get_health(force=True)",
+          _r.status_code == 200 and _gh_calls == [True], _gh_calls)
+    _r = _c31.get("/admin/login?tab=dash&probe=1&frag=1")
+    check("probe=1 带 frag=1 时不重复强制检测", _r.status_code == 200 and _gh_calls == [True], _gh_calls)
+    _gh_calls.clear()
+    _console.get_health = lambda force=False: (_gh_calls.append(force), (_ for _ in ()).throw(RuntimeError("boom")))[1]
+    _r = _c31.get("/admin/login?tab=dash&probe=1")
+    check("探针异常不影响大盘渲染（仍 200）", _r.status_code == 200 and _gh_calls == [True], _r.status_code)
+finally:
+    _console.get_health = _o31["get_health"]
+    _notify.notify_alert_event = _o31["notify_fn"]
+    _notify.ALERT_STATE_FILE = _o31["state"]
+    _notify.ALERTS_FILE = _o31["alerts"]
+    _notify.NOTIFY_LOG_FILE = _o31["notify_log"]
+    _console.OPS_LOG_FILE = _o31["ops"]
+    _cc.CONFIG_FILE = _o31["cfg"]
+    _cc.BAK_FILE = _o31["bak"]
+    _cc._cache.clear()
+    _cc._cache.update(_o31["cc_cache"])
+    _notify._cfg.ALERT_FAIL_THRESHOLD = _o31["threshold"]
+    _notify._cfg.ALERT_COOLDOWN_SECONDS = _o31["cooldown"]
+    _notify._cfg.ALERT_RECOVER_THRESHOLD = _o31["recover"]
+    _notify._cfg.OA_MSG.clear()
+    _notify._cfg.OA_MSG.update(_o31["oa"])
+    _sh.rmtree(_p31, ignore_errors=True)
+
+print("\n[32] P0-3 多时间窗趋势（24h / 7d 按日汇总）")
+_p32 = tempfile.mkdtemp(prefix="selftest-trend-")
+_o32 = {
+    "log_dir": _console._config.LOG_DIR,
+    "access": _la.ACCESS_LOG_FILE,
+    "cfg": _cc.CONFIG_FILE, "bak": _cc.BAK_FILE,
+    "cc_cache": dict(_cc._cache),
+}
+try:
+    _console._config.LOG_DIR = _p32
+    _la.ACCESS_LOG_FILE = os.path.join(_p32, "api_access.jsonl")
+    _authz._login_state.clear()
+    _c32 = _app.test_client()
+    _c32.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+
+    # 分桶单元：7 天，最旧在左，跨天正确归桶
+    _t32 = _time.strftime("%Y-%m-%d")
+    _bk = _console._daily_buckets([
+        {"timestamp": _t32 + " 10:00:00", "status_code": 200},
+        {"timestamp": _t32 + " 11:00:00", "status_code": 503},
+        {"timestamp": _t32 + " 12:00:00", "status_code": 200, "action": "error"},
+    ])
+    check("7 天日桶固定 7 个且最旧在左", len(_bk) == 7 and _bk[-1]["date"] == _t32, _bk[0])
+    check("当天成功/失败归桶正确", _bk[-1]["ok"] == 1 and _bk[-1]["fail"] == 2, _bk[-1])
+    check("日桶含 label(MM-DD)", _bk[-1]["label"] == _t32[5:], _bk[-1]["label"])
+    check("超窗记录不入桶", all(b["ok"] == 0 and b["fail"] == 0 for b in _bk[:-1]), "")
+
+    # 7 日聚合必须能跨过轮转归档（含 archive 文件）
+    _arch = os.path.join(_p32, "api_access_20261201_000000.jsonl")
+    with open(_arch, "w", encoding="utf-8") as _f:
+        for _i in range(3):
+            _f.write(json.dumps({"timestamp": _t32 + " 09:0%d:00" % _i, "status_code": 200,
+                                 "path": "/api/exit-permit/build-by-req"}, ensure_ascii=False) + "\n")
+        _f.write("坏行\n")
+    _rows_cur = _la.aggregate_logs_since(_time.time() - 7 * 86400)
+    _rows_all = _la.aggregate_logs_since(_time.time() - 7 * 86400, include_archives=True)
+    check("默认聚合只读当前文件（不含归档）", len(_rows_cur) == 0, len(_rows_cur))
+    check("include_archives 合并归档且坏行跳过", len(_rows_all) == 3, len(_rows_all))
+    check("归档+当前都读：乱序/坏行不影响解析", all(r.get("status_code") == 200 for r in _rows_all), "")
+
+    # 缓存：落盘 logs/daily_stats.json，二次调用直接命中缓存不重扫
+    _cache_path = os.path.join(_p32, "daily_stats.json")
+    _d1 = _console._daily_stats(refresh=True)
+    check("daily_stats 落盘 + 返回 7 天", os.path.isfile(_cache_path) and len(_d1) == 7, len(_d1))
+    check("当日归档记录计入日聚合", _d1[-1]["ok"] == 3, _d1[-1])
+    with open(_cache_path, "r", encoding="utf-8") as _f:
+        _cached_data = json.load(_f)
+    check("缓存文件含 generated_at 与 days", isinstance(_cached_data.get("generated_at"), (int, float))
+          and len(_cached_data.get("days") or []) == 7, list(_cached_data.keys()))
+    # 改日志再加一条，TTL 内应仍返回缓存（不重算）
+    with open(_la.ACCESS_LOG_FILE, "w", encoding="utf-8") as _f:
+        _f.write(json.dumps({"timestamp": _t32 + " 23:00:00", "status_code": 200}) + "\n")
+    _d2 = _console._daily_stats()
+    check("120s 内命中缓存（不重算）", _d2[-1]["ok"] == 3, _d2[-1])
+    _d3 = _console._daily_stats(refresh=True)
+    check("refresh=True 绕过缓存重算", _d3[-1]["ok"] == 4, _d3[-1])
+    # 过期缓存（TTL 外）自动重算
+    with open(_cache_path, "r", encoding="utf-8") as _f:
+        _cc32 = json.load(_f)
+    _cc32["generated_at"] = 0
+    with open(_cache_path, "w", encoding="utf-8") as _f:
+        json.dump(_cc32, _f, ensure_ascii=False)
+    _d4 = _console._daily_stats()
+    check("缓存过期后自动重算", _d4[-1]["ok"] == 4, _d4[-1])
+    # 坏缓存文件不抛异常
+    with open(_cache_path, "w", encoding="utf-8") as _f:
+        _f.write("{bad json")
+    check("缓存文件损坏时回落重算不抛", len(_console._daily_stats()) == 7, "")
+
+    # console/data 带 daily 字段
+    _r32 = _c32.get("/admin/console/data")
+    _j32 = _r32.get_json() or {}
+    check("console/data 带 daily（7 条，含 label/ok/fail）",
+          len(_j32.get("daily") or []) == 7 and all(k in _j32["daily"][-1] for k in ("label", "ok", "fail")), _j32.get("daily") and _j32["daily"][-1])
+
+    # 大盘默认 24h，?trend=7d 切 7 天
+    _h24 = _c32.get("/admin/login?tab=dash").get_data(as_text=True)
+    check("默认展示近 24 小时趋势", "近 24 小时调用趋势" in _h24 and "近 7 天调用趋势" not in _h24, "")
+    check("默认无 trend=7d 时 24h 高亮且 7 天链接存在",
+          'href="/admin/login?tab=dash"' in _h24 and 'href="/admin/login?tab=dash&trend=7d"' in _h24, "")
+    _h7 = _c32.get("/admin/login?tab=dash&trend=7d").get_data(as_text=True)
+    check("trend=7d 渲染近 7 天调用趋势", "近 7 天调用趋势" in _h7 and "近 24 小时调用趋势" not in _h7, "")
+    check("7 天图 aria 标注可访问", 'aria-label="近7天调用趋势"' in _h7 and "<svg" in _h7, "")
+    check("7 天图刻度为 MM-DD（含今天）", _t32[5:] in _h7, "")
+    _h7f = _c32.get("/admin/login?tab=dash&trend=7d&frag=1").get_data(as_text=True)
+    check("frag=1 带 trend=7d 片段同样渲染 7 天图", "近 7 天调用趋势" in _h7f and "<svg" in _h7f, "")
+    check("frag=1 带 trend=7d 时轮询脚本保留 trend 参数",
+          "_tp=location.search.indexOf('trend=7d')>=0?'&trend=7d':''" in _h7, "")
+    check("轮询签名包含 daily 汇总（变化才刷新）", "(d.daily||[])" in _h7, "")
+    check("切换链接样式 a.mini.on 已定义", "a.mini.on{" in _h7, "")
+    # _trend_svg 不因刻度步长异常
+    _svg24 = _console._trend_svg([{"label": "01:00", "ok": 1, "fail": 0}] * 24)
+    _svg7 = _console._trend_svg([{"label": "12-15", "ok": 0, "fail": 0}] * 7, "近7天调用趋势")
+    check("24h/7d 共用趋势 SVG 且 7 点全标刻度",
+          _svg24.count("<rect") == 24 and _svg7.count("<text") == 7, (_svg24.count("<rect"), _svg7.count("<text")))
+    check("全天无调用时峰值回落 1 不除零", "<rect" not in _svg7, "")
+finally:
+    _console._config.LOG_DIR = _o32["log_dir"]
+    _la.ACCESS_LOG_FILE = _o32["access"]
+    _cc.CONFIG_FILE = _o32["cfg"]
+    _cc.BAK_FILE = _o32["bak"]
+    _cc._cache.clear()
+    _cc._cache.update(_o32["cc_cache"])
+    _sh.rmtree(_p32, ignore_errors=True)
+
+print("\n[33] P1-1 服务目录配置视图（保存复用巡检项接口，巡检配置页卡片保留）")
+import console_config as _cc33
+_p33 = tempfile.mkdtemp(prefix="selftest-p11-")
+_o33 = {
+    "cfg": _cc33.CONFIG_FILE, "bak": _cc33.BAK_FILE, "ops_cfg": _cc33.OPS_LOG_FILE,
+    "ops_console": _console.OPS_LOG_FILE, "health": _probe.HEALTH_FILE,
+    "cache": dict(_cc33._cache),
+}
+try:
+    _cc33.CONFIG_FILE = os.path.join(_p33, "console_config.json")
+    _cc33.BAK_FILE = os.path.join(_p33, "console_config.bak")
+    _cc33.OPS_LOG_FILE = os.path.join(_p33, "admin_ops.jsonl")
+    _console.OPS_LOG_FILE = os.path.join(_p33, "admin_ops.jsonl")
+    _probe.HEALTH_FILE = os.path.join(_p33, "health.json")
+    _cc33._cache.update({"key": None, "data": None})
+    _authz._login_state.clear()
+    _c33 = _app.test_client()
+    _c33.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+
+    _r33 = _c33.get("/admin/login?tab=services")
+    _h33 = _r33.get_data(as_text=True)
+    check("P1-1 服务目录页 200 且四个流程各一张配置表单",
+          _r33.status_code == 200 and _h33.count('action="/admin/alerts/patrol/services"') == len(FLOWS)
+          and _h33.count('name="next" value="services"') == len(FLOWS), _h33.count('name="next" value="services"'))
+    check("P1-1 每张卡片含六字段可编辑",
+          all(f'name="{f}"' in _h33 for f in ("display_name", "slow_ms", "note", "enabled_check", "enabled_alert", "in_daily_summary")), "")
+    check("P1-1 卡片保留只读信息（主表/路由/缓存页/成功率/日志入口）",
+          "formtable_main_719" in _h33 and "/api/exit-permit/build-by-req" in _h33
+          and "近24h 成功率" in _h33 and "缓存页" in _h33 and "查看该接口日志" in _h33, "")
+    check("P1-1 服务目录仍无试跑按钮", "action='/admin/services/try_run'" not in _h33 and "试跑一次" not in _h33, "")
+
+    # 保存：改 719 显示名/阈值/备注，取消参与巡检
+    _before33 = open(_cc33.CONFIG_FILE, "rb").read() if os.path.exists(_cc33.CONFIG_FILE) else b""
+    _r33 = _c33.post("/admin/alerts/patrol/services", data={
+        "service": "719", "next": "services", "display_name": "出门证-服务目录", "slow_ms": "1500",
+        "note": "来自服务目录", "enabled_alert": "1", "in_daily_summary": "1"})
+    _h33 = _r33.get_data(as_text=True)
+    _c33cfg = _cc33.load_config()
+    check("P1-1 保存成功 200 并回显成功横幅",
+          _r33.status_code == 200 and "配置已保存" in _h33 and 'class="msg ok"' in _h33, _r33.status_code)
+    check("P1-1 落盘字段正确（display_name/slow_ms/note/enabled_check=False）",
+          _c33cfg["services"]["719"]["display_name"] == "出门证-服务目录"
+          and _c33cfg["services"]["719"]["slow_ms"] == 1500
+          and _c33cfg["services"]["719"]["note"] == "来自服务目录"
+          and _c33cfg["services"]["719"]["enabled_check"] is False
+          and _c33cfg["services"]["719"]["enabled_alert"] is True, _c33cfg["services"]["719"])
+    check("P1-1 回显页面带新显示名", "出门证-服务目录" in _h33, "")
+
+    # 非法输入：slow_ms 越界 / 空显示名 → 400 且文件不变
+    _snap33 = open(_cc33.CONFIG_FILE, "rb").read()
+    _r33 = _c33.post("/admin/alerts/patrol/services", data={
+        "service": "719", "next": "services", "display_name": "x", "slow_ms": "99999"})
+    check("P1-1 非法 slow_ms 返回 400 并回显错误且文件不变",
+          _r33.status_code == 400 and 'class="msg err"' in _r33.get_data(as_text=True)
+          and open(_cc33.CONFIG_FILE, "rb").read() == _snap33, _r33.status_code)
+    _r33 = _c33.post("/admin/alerts/patrol/services", data={
+        "service": "719", "next": "services", "display_name": "  ", "slow_ms": "1000"})
+    check("P1-1 空显示名返回 400 且文件不变",
+          _r33.status_code == 400 and open(_cc33.CONFIG_FILE, "rb").read() == _snap33, _r33.status_code)
+    _r33 = _c33.post("/admin/alerts/patrol/services", data={"service": "999", "next": "services", "display_name": "x"})
+    check("P1-1 未知服务键返回 400", _r33.status_code == 400, _r33.status_code)
+
+    # 审计：config_save section=services
+    _ops33 = [json.loads(l) for l in open(_cc33.OPS_LOG_FILE, encoding="utf-8") if l.strip()] if os.path.exists(_cc33.OPS_LOG_FILE) else []
+    check("P1-1 保存写审计 config_save(services, ok)",
+          any(a.get("event") == "config_save" and a.get("section") == "services" and a.get("ok") for a in _ops33), _ops33[-1:] if _ops33 else [])
+
+    # JSON API 口径
+    _r33 = _c33.post("/admin/alerts/patrol/services", data={"service": "720", "display_name": "物资-API", "slow_ms": "3000"},
+                     headers={"Accept": "application/json"})
+    _j33 = _r33.get_json() or {}
+    check("P1-1 JSON Accept 返回 {ok,msg,service}",
+          _r33.status_code == 200 and _j33.get("ok") is True and _j33.get("service") == "720", _j33)
+
+    # 未登录 POST → 302 且不写库
+    _snap33b = open(_cc33.CONFIG_FILE, "rb").read()
+    _c33anon = _app.test_client()
+    _authz._login_state.clear()
+    _r33 = _c33anon.post("/admin/alerts/patrol/services", data={"service": "719", "next": "services", "display_name": "匿名"})
+    check("P1-1 未登录 POST 302 回登录且不落盘",
+          _r33.status_code == 302 and open(_cc33.CONFIG_FILE, "rb").read() == _snap33b, _r33.status_code)
+
+    # 巡检配置页卡片保留（第 5 点不删），仍可保存并回巡检页
+    _authz._login_state.clear()
+    _c33b = _app.test_client()
+    _c33b.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _hp33 = _c33b.get("/admin/login?tab=alerts&sub=patrol").get_data(as_text=True)
+    check("P1-1 巡检配置页 5 张服务卡保留",
+          _hp33.count('action="/admin/alerts/patrol/services"') == 5, _hp33.count('action="/admin/alerts/patrol/services"'))
+    _r33 = _c33b.post("/admin/alerts/patrol/services", data={"service": "719", "display_name": "出门证-巡检页", "slow_ms": "3000"})
+    check("P1-1 巡检页保存仍回巡检页（无 next=services）",
+          _r33.status_code == 200 and "巡检项 #719 配置已保存" in _r33.get_data(as_text=True)
+          and "每日巡检计划" in _r33.get_data(as_text=True), _r33.status_code)
+
+    # 大盘服务卡显示名优先取 display_name
+    _data33 = _console._build_dashboard_data()
+    _svc719 = next(s for s in _data33["services"] if s["tag"] == "719")
+    check("P1-1 大盘服务卡 name 取 display_name", _svc719["name"] == "出门证-巡检页", _svc719["name"])
+    # 查询参数 msg/kind 透传到服务目录页
+    _hm33 = _c33b.get("/admin/login?tab=services&msg=%E4%BF%9D%E5%AD%98%E6%88%90%E5%8A%9F&kind=ok").get_data(as_text=True)
+    check("P1-1 服务目录透传 msg/kind 横幅", 'class="msg ok">保存成功' in _hm33, "")
+finally:
+    _cc33.CONFIG_FILE = _o33["cfg"]
+    _cc33.BAK_FILE = _o33["bak"]
+    _cc33.OPS_LOG_FILE = _o33["ops_cfg"]
+    _console.OPS_LOG_FILE = _o33["ops_console"]
+    _probe.HEALTH_FILE = _o33["health"]
+    _cc33._cache.clear()
+    _cc33._cache.update(_o33["cache"])
+    _sh.rmtree(_p33, ignore_errors=True)
 
 print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))

@@ -94,17 +94,47 @@ def record_api_log(entry: dict):
         logger.exception("写入访问日志失败")
 
 
-def aggregate_logs_since(since_ts: float) -> list:
+def _log_files(include_archives: bool) -> list:
+    """当前访问日志 +（可选）轮转归档 api_access_*.jsonl，按文件名升序（旧→新）。"""
+    files = []
+    if include_archives:
+        d = os.path.dirname(ACCESS_LOG_FILE)
+        try:
+            files.extend(os.path.join(d, n) for n in sorted(os.listdir(d))
+                         if n.startswith("api_access_") and n.endswith(".jsonl"))
+        except OSError:
+            pass
+    if os.path.isfile(ACCESS_LOG_FILE):
+        files.append(ACCESS_LOG_FILE)
+    return files
+
+
+def aggregate_logs_since(since_ts: float, include_archives: bool = False) -> list:
     """读取 since_ts 之后（unix 秒）的全部访问日志，按时间新→旧返回。
 
-    供运维大盘 24h 聚合用：和 read_recent_logs 的区别是它不设条数上限、
+    供运维大盘聚合用：和 read_recent_logs 的区别是它不设条数上限、
     按时间窗过滤。单行解析失败跳过，文件不存在返回空列表。
+    include_archives=True 时连轮转归档一起读（7 天趋势要跨过轮转边界）。
     """
-    if not os.path.isfile(ACCESS_LOG_FILE):
+    files = _log_files(include_archives)
+    if not files:
         return []
     rows = []
     try:
-        with open(ACCESS_LOG_FILE, "r", encoding="utf-8") as f:
+        for path in files:
+            rows.extend(_iter_file_since(path, since_ts))
+    except Exception:
+        logger.exception("聚合访问日志失败")
+        return []
+    rows.reverse()
+    return rows
+
+
+def _iter_file_since(path: str, since_ts: float) -> list:
+    """单个日志文件里 timestamp >= since_ts 的行（新→旧由调用方统一 reverse）。"""
+    out = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -121,12 +151,11 @@ def aggregate_logs_since(since_ts: float) -> list:
                 except (ValueError, TypeError):
                     continue
                 if ts >= since_ts:
-                    rows.append(item)
-    except Exception:
-        logger.exception("聚合访问日志失败")
+                    out.append(item)
+    except OSError:
+        logger.warning("读取访问日志失败，跳过：%s", path)
         return []
-    rows.reverse()
-    return rows
+    return out
 
 
 def read_recent_logs(limit: int = 200, req_filter: str = "", path_filter: str = "", action_filter: str = "",

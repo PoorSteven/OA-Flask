@@ -322,7 +322,7 @@ _AUDIT_EVENT_LABEL = {"login": "登录", "logout": "退出", "change_token": "�
                       "alert_test": "测试消息", "alert_ack": "确认告警",
                       "cache_clean": "清空缓存", "cache_clean_denied": "清空缓存（被拒）",
                       "try_run": "试跑一次", "try_run_failed": "试跑一次（失败）", "try_run_denied": "试跑一次（被拒）",
-                      "alert_config": "修改告警配置",
+                      "alert_config": "修改告警配置", "alert_mute": "告警静默窗口",
                       "config_save": "保存后台配置", "config_reset": "恢复默认配置",
                       "config_import": "导入后台配置"}
 _AUDIT_DETAIL_LABEL = {
@@ -403,6 +403,64 @@ def _parse_ts(raw):
         return datetime.strptime(str(raw or "")[:19], "%Y-%m-%d %H:%M:%S")
     except (ValueError, TypeError):
         return None
+
+
+_TREND_DAYS = 7
+_DAILY_TTL = 120
+
+
+def _daily_buckets(rows: list, days: int = _TREND_DAYS) -> list:
+    """近 N 天按自然日分桶（最旧在左）：{label, date, ok, fail}。"""
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    ds = [(today - timedelta(days=i)) for i in range(days - 1, -1, -1)]
+    keys = [d.strftime("%Y-%m-%d") for d in ds]
+    ok = dict.fromkeys(keys, 0)
+    fail = dict.fromkeys(keys, 0)
+    for r in rows:
+        dt = _parse_ts(r.get("timestamp"))
+        if not dt:
+            continue
+        k = dt.strftime("%Y-%m-%d")
+        if k not in ok:
+            continue
+        if _is_fail(r):
+            fail[k] += 1
+        else:
+            ok[k] += 1
+    return [{"label": d.strftime("%m-%d"), "date": k, "ok": ok[k], "fail": fail[k]}
+            for d, k in zip(ds, keys)]
+
+
+def _daily_stats(refresh: bool = False) -> list:
+    """近 7 天每日汇总（读归档日志），带 120s 文件缓存 logs/daily_stats.json。
+
+    30s 轮询一次大盘，不缓存就要每轮扫 7 天日志；缓存按生成时刻 TTL 失效。
+    """
+    cache_file = os.path.join(_config.LOG_DIR, "daily_stats.json")
+    now = time.time()
+    today = datetime.now().strftime("%Y-%m-%d")
+    if not refresh:
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                c = json.load(f)
+            days = c.get("days") if isinstance(c, dict) else None
+            if (isinstance(days, list) and len(days) == _TREND_DAYS
+                    and now - float(c.get("generated_at") or 0) < _DAILY_TTL
+                    and days[-1].get("date") == today):
+                return days
+        except Exception:
+            pass
+    rows = aggregate_logs_since(now - _TREND_DAYS * 86400, include_archives=True)
+    days = _daily_buckets(rows)
+    try:
+        os.makedirs(_config.LOG_DIR, exist_ok=True)
+        tmp = cache_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"generated_at": now, "days": days}, f, ensure_ascii=False)
+        os.replace(tmp, cache_file)
+    except Exception:
+        pass
+    return days
 
 
 def _hourly_buckets(rows: list) -> list:
@@ -523,6 +581,11 @@ def _build_dashboard_data() -> dict:
         checked_ts_int = None
     probe_fresh = bool(checked_ts_int) and (time.time() - checked_ts_int) < PROBE_INTERVAL
 
+    try:
+        import console_config as _ccd
+        _disp = {k: (v or {}).get("display_name") for k, v in (_ccd.load_config().get("services") or {}).items()}
+    except Exception:
+        _disp = {}
     services = []
     for f in FLOWS:
         h = apis_health.get(f.tag) or {}
@@ -537,7 +600,7 @@ def _build_dashboard_data() -> dict:
             state = "bad"
         err = st.get("last_error") or {}
         services.append({
-            "tag": f.tag, "name": f.name, "table": f.table, "route": f.route,
+            "tag": f.tag, "name": str(_disp.get(f.tag) or f.name), "table": f.table, "route": f.route,
             "output_dir": f.output_dir, "url_prefix": f.url_prefix, "dir_name": f.dir_name,
             "state": state,
             "probe": {
@@ -575,6 +638,7 @@ def _build_dashboard_data() -> dict:
         "services": services,
         "totals24h": {"total": stats["total"], "failed": stats["failed"]},
         "hourly": stats["hourly"],
+        "daily": _daily_stats(),
         "errors": stats["errors"],
         "events": stats["events"],
         "metrics": {"generation": gen_total, "generation_failed": gen_failed},
@@ -845,6 +909,7 @@ button{background:var(--primary);color:#fff;border-color:transparent;font-weight
 button:hover{background:var(--primary-hover);box-shadow:var(--shadow-sm)}
 button.mini,a.mini{padding:5px 12px;font-size:12px;min-height:0;border-radius:var(--radius-sm)}
 a.mini{display:inline-block;background:var(--primary-soft);color:var(--primary);border:1px solid var(--primary-border);font-weight:600;line-height:1.6}
+a.mini.on{background:var(--primary);color:#fff;border-color:var(--primary)}
 a.mini:hover{background:var(--primary);color:#fff;border-color:var(--primary)}
 label.f{display:block;font-size:13px;font-weight:600;margin:16px 0 7px;color:var(--tx2);letter-spacing:.2px}
 .alcfg{display:block;max-width:640px}
@@ -1043,8 +1108,8 @@ def render_login_page(next_path: str, msg: str = "", msg_kind: str = "err") -> s
 </body></html>"""
 
 
-def _trend_svg(hourly: list) -> str:
-    """近 24h 调用趋势：成功用蓝柱，失败用红段叠加在顶部（纯 SVG，不引图表库）。"""
+def _trend_svg(hourly: list, aria: str = "近24小时调用趋势") -> str:
+    """调用趋势柱状图：成功蓝柱，失败红段叠顶部（纯 SVG，不引图表库）。24h 与 7d 共用。"""
     peak = max([h["ok"] + h["fail"] for h in hourly] + [1])
     W, H, pad_l, pad_b, pad_t = 560, 152, 26, 18, 8
     plot_h = H - pad_b - pad_t
@@ -1066,11 +1131,12 @@ def _trend_svg(hourly: list) -> str:
         if fail_h > 0:
             bars.append(f'<rect x="{x:.1f}" y="{base_y - bar_h:.1f}" width="{bw:.1f}" height="{max(fail_h, 2):.1f}" rx="2" class="bar-fail"/>')
     labels = []
-    for i in range(0, len(hourly), max(len(hourly) // 5, 1)):
+    step = 1 if len(hourly) <= 8 else max(len(hourly) // 5, 1)
+    for i in range(0, len(hourly), step):
         x = pad_l + slot * i + slot / 2
         labels.append(f'<text x="{x:.1f}" y="{H - 4}" class="axis-tx" text-anchor="middle">{escape(hourly[i]["label"])}</text>')
     defs = '<defs><linearGradient id="okGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" class="stop-b"/><stop offset="100%" class="stop-a"/></linearGradient></defs>'
-    return f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="近24小时调用趋势">{defs}{"".join(grid)}{"".join(bars)}{"".join(labels)}</svg>'
+    return f'<svg viewBox="0 0 {W} {H}" role="img" aria-label="{escape(aria)}">{defs}{"".join(grid)}{"".join(bars)}{"".join(labels)}</svg>'
 
 
 def _stale_banner(data: dict) -> str:
@@ -1082,7 +1148,42 @@ def _stale_banner(data: dict) -> str:
     return (
         f'<div class="banner"><span>⚠ 探针数据{escape(age_txt)}'
         f'（上次检测 {escape(str(data.get("checked_at") or "尚未检测"))}）· 服务卡状态可能是旧的</span>'
-        f'<a href="/admin/login?tab=logs&probe=1">立即检测</a></div>'
+        f'<a href="/admin/login?tab=dash&probe=1">立即检测</a></div>'
+    )
+
+
+def _dash_controls_html(checked_at: str) -> str:
+    """大盘顶栏：立即检测（P0-2 手动跑一轮探针）+ 告警静默窗口（P0-1 一键静默/取消）。"""
+    import notify
+
+    m = notify.get_mute()
+    if m["active"]:
+        reason = f' · 原因：{escape(m["reason"])}' if m["reason"] else ""
+        mute_part = (
+            f'<span class="tag warn">告警静默中</span>'
+            f'<span class="hint" style="margin:0">至 {escape(m["until_text"])}（剩余 {escape(m["left_text"])}'
+            f'，操作人 {escape(m["operator"] or "—")}{reason}）· 期间告警照常记录但不发 OA 消息</span>'
+            f'<form method="post" action="/admin/alerts/mute" style="display:inline;margin:0">'
+            f'<input type="hidden" name="action" value="cancel" />'
+            f'<input type="hidden" name="next" value="dash" />'
+            f'<button type="submit" class="mini">取消静默</button></form>'
+        )
+    else:
+        btns = "".join(
+            f'<form method="post" action="/admin/alerts/mute" style="display:inline;margin:0">'
+            f'<input type="hidden" name="action" value="mute" />'
+            f'<input type="hidden" name="minutes" value="{mins}" />'
+            f'<input type="hidden" name="next" value="dash" />'
+            f'<button type="submit" class="mini">{label}</button></form>'
+            for mins, label in ((30, "静默 30 分钟"), (60, "静默 1 小时"), (120, "静默 2 小时"))
+        )
+        mute_part = f'<span class="hint" style="margin:0">告警静默：</span>{btns}'
+    return (
+        f'<div class="card" style="margin-bottom:12px;padding:12px 18px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">'
+        f'<a class="mini" href="/admin/login?tab=dash&probe=1" style="padding:7px 14px">立即检测</a>'
+        f'<span class="hint" style="margin:0">手动跑一轮探针并刷新大盘（上次检测 {escape(str(checked_at or "尚未检测"))}'
+        f' · 每 {max(PROBE_INTERVAL // 60, 1)} 分钟自动一轮）</span>'
+        f'<span style="flex:1"></span>{mute_part}</div>'
     )
 
 
@@ -1106,6 +1207,11 @@ def _render_dash(data: dict, frag: bool = False) -> str:
     probe_db = (load_cached() or {}).get("db") or {}
     db_ms = probe_db.get("ms")
     fail_cls = "bad" if failed24 else "ok"
+    trend_7d = request.args.get("trend") == "7d"
+    trend_24_lnk = '<a class="mini%s" href="/admin/login?tab=dash">24 小时</a>' % ("" if trend_7d else " on")
+    trend_7d_lnk = '<a class="mini%s" href="/admin/login?tab=dash&trend=7d">7 天</a>' % (" on" if trend_7d else "")
+    trend_html = (_trend_svg(data.get("daily") or [], "近7天调用趋势") if trend_7d
+                  else _trend_svg(data["hourly"]))
 
     errors = data["errors"] or []
     err_max = max([e["count"] for e in errors] + [1])
@@ -1180,7 +1286,7 @@ def _render_dash(data: dict, frag: bool = False) -> str:
         hist_html = '<div class="card"><h3>探针历史（近 10 轮）</h3><p class="hint" style="margin:0">暂无历史</p></div>'
 
     body = f"""
-{stale_html}{clean_msg}
+{stale_html}{clean_msg}{_dash_controls_html(data.get("checked_at") or "")}
 <div class="kpis">
   <div class="kpi"><div class="k">注册 API 服务</div><div class="v">{len(data['services'])} <small>个流程</small></div><div class="d">flows 注册表</div></div>
   <div class="kpi"><div class="k">数据库探针</div><div class="v {db_cls}">{db_txt}</div><div class="d">{escape(str(db_ms) + ' ms' if db_ms is not None else '上次检测 ' + str(data['checked_at']))}</div></div>
@@ -1188,8 +1294,8 @@ def _render_dash(data: dict, frag: bool = False) -> str:
   <div class="kpi"><div class="k">近 24 小时失败</div><div class="v {fail_cls}">{failed24}</div><div class="d">进程运行 {escape(data['uptime_text'])}</div></div>
 </div>
 <div class="row2">
-  <div class="card chart"><h3>近 24 小时调用趋势 <span class="legend"><span class="dot blue"></span>成功　<span class="dot red"></span>失败</span></h3>
-    {_trend_svg(data['hourly'])}</div>
+  <div class="card chart"><h3>{'近 7 天调用趋势' if trend_7d else '近 24 小时调用趋势'} <span class="legend">{trend_24_lnk}{trend_7d_lnk} <span class="dot blue"></span>成功　<span class="dot red"></span>失败</span></h3>
+    {trend_html}</div>
   <div class="card"><h3>错误分布（近 24 小时）</h3>{err_rows}
     <p class="hint" style="margin:10px 0 0">点服务卡 → 页内切到「日志审计」并按该接口过滤。</p></div>
 </div>
@@ -1203,11 +1309,11 @@ def _render_dash(data: dict, frag: bool = False) -> str:
     if frag:
         return body
     script = """<script>
-var _sig='',_busy=false;
+var _sig='',_busy=false,_tp=location.search.indexOf('trend=7d')>=0?'&trend=7d':'';
 function _stamp(){var e=document.getElementById('refreshedAt');if(e){var d=new Date();e.textContent='异步刷新 30 秒 · 数据时间 '+d.toTimeString().slice(0,8);}}
 function _swap(sig){
   _busy=true;
-  fetch('/admin/login?tab=dash&frag=1',{headers:{'Accept':'text/html'}}).then(function(r){
+  fetch('/admin/login?tab=dash&frag=1'+_tp,{headers:{'Accept':'text/html'}}).then(function(r){
     if(!r.ok)throw new Error('auth');return r.text();
   }).then(function(t){
     var root=document.getElementById('dashRoot');
@@ -1220,7 +1326,7 @@ setInterval(function(){
   if(_busy)return;
   fetch('/admin/console/data',{headers:{'Accept':'application/json'}}).then(function(r){return r.ok?r.json():null;}).then(function(d){
     if(!d)return;
-    var s=JSON.stringify({t:d.totals24h,u:d.uptime_text,c:d.checked_at,y:(d.system||{}).levels});
+    var s=JSON.stringify({t:d.totals24h,g:(d.daily||[]).map(function(x){return x.ok+x.fail}),u:d.uptime_text,c:d.checked_at,y:(d.system||{}).levels});
     if(_sig&&s!==_sig){_swap(s);}
     else{_sig=s;_stamp();}
   }).catch(function(){});
@@ -1248,24 +1354,54 @@ def _try_run_html(res: dict | None) -> str:
     return f'<div class="msg {kind}">{escape(txt)}</div>'
 
 
-def _render_services(data: dict, try_res: dict | None = None) -> str:
-    rows = []
+_SVC_STATE_LABEL = {"ok": '<span class="ok">正常</span>', "slow": '<span class="warn">慢响应</span>',
+                    "bad": '<span class="bad">失败</span>', "none": '<span class="muted">未检测</span>'}
+
+
+def _render_services(data: dict, try_res: dict | None = None, msg: str = "", msg_kind: str = "ok") -> str:
+    """P1-1 服务目录：每个注册流程一块「配置 + 运行状态」，保存复用 /admin/alerts/patrol/services。"""
+    import console_config as _cc
+
+    cfg_svcs = (_cc.load_config().get("services") or {})
+    msg_html = f'<div class="msg {escape(msg_kind)}">{escape(msg)}</div>' if msg else ""
+    cards = []
     for s in data["services"]:
-        rows.append(
-            f"<tr><td><b>{escape(s['name'])}</b><br><span class='muted'>#{escape(s['tag'])}</span></td>"
-            f"<td><code>{escape(s['table'])}</code></td>"
-            f"<td><code>{escape(s['route'])}</code></td>"
-            f"<td><code>{escape(s['dir_name'])}</code><br><span class='muted'>{escape(s['url_prefix'])}</span></td>"
-            f"<td><code>{escape(s['output_dir'])}</code></td>"
-            f"<td><a href='/admin/login?tab=logs&path={escape(s['route'])}'>查看该接口日志</a></td></tr>"
-        )
-    body_rows = "\n".join(rows) if rows else "<tr><td colspan='6' class='empty'>注册表为空</td></tr>"
+        key = s["tag"]
+        c = cfg_svcs.get(key) or _cc.DEFAULT_SERVICES.get(key) or {}
+        name = str(c.get("display_name") or s["name"])
+        slow = int(c.get("slow_ms") if c.get("slow_ms") is not None else 3000)
+        st = s.get("stats24h") or {}
+        rate = st.get("success_rate")
+        rate_txt = f"{rate}%" if rate is not None else "—"
+        cards.append(f"""
+<div class="card">
+  <h3>{escape(name)} <span class="legend">#{escape(key)} · {escape(s['name'])}</span>
+    <span class="legend" style="float:right">{_SVC_STATE_LABEL.get(s.get('state'), '')} · 近24h 成功率 {escape(rate_txt)} · 缓存页 {int(s.get('cache_pages') or 0)}</span></h3>
+  {_svc_readonly_info(key)}
+  <div class="readonly"><b>缓存目录名 / URL 前缀：</b><code>{escape(s['dir_name'])}</code> · {escape(s['url_prefix'])}
+    · <b>落盘目录：</b><code>{escape(s['output_dir'])}</code>
+    · <a href="/admin/login?tab=logs&path={escape(s['route'])}">查看该接口日志</a></div>
+  <form method="post" action="/admin/alerts/patrol/services" class="cfgrow">
+    <input type="hidden" name="service" value="{escape(key)}" />
+    <input type="hidden" name="next" value="services" />
+    <div><label for="dn_{escape(key)}">显示名称（≤30 字）</label>
+      <input type="text" id="dn_{escape(key)}" name="display_name" value="{escape(name)}" maxlength="30" /></div>
+    <div><label for="sm_{escape(key)}">慢响应阈值 slow_ms（0~60000）</label>
+      <input type="number" id="sm_{escape(key)}" name="slow_ms" value="{slow}" min="0" max="60000" step="100" /></div>
+    <div class="full"><label for="nt_{escape(key)}">说明备注（≤200 字）</label>
+      <input type="text" id="nt_{escape(key)}" name="note" value="{escape(str(c.get('note') or ''))}" maxlength="200" /></div>
+    <label class="chk" for="ec_{escape(key)}"><input type="checkbox" id="ec_{escape(key)}" name="enabled_check" value="1"{' checked' if c.get('enabled_check', True) else ''} /> 参与巡检（enabled_check）</label>
+    <label class="chk" for="ea_{escape(key)}"><input type="checkbox" id="ea_{escape(key)}" name="enabled_alert" value="1"{' checked' if c.get('enabled_alert', True) else ''} /> 参与告警（enabled_alert）</label>
+    <label class="chk" for="ds_{escape(key)}"><input type="checkbox" id="ds_{escape(key)}" name="in_daily_summary" value="1"{' checked' if c.get('in_daily_summary', True) else ''} /> 计入每日摘要（in_daily_summary）</label>
+    <div class="full"><button type="submit">保存 {escape(name)} 配置</button></div>
+  </form>
+</div>""")
+    cards_html = "".join(cards) if cards else '<div class="card"><p class="empty">注册表为空</p></div>'
     body = f"""
-<p class="hint" style="margin:0 0 12px">当前进程已注册的全部 API 服务，数据源为 flows 注册表（路由、探针、日志下拉、SPA 白名单都由它生成）。新增流程只需在 flows.py 加一行定义并新建对应 service 与模板。</p>
+<p class="hint" style="margin:0 0 12px">当前进程已注册的全部 API 服务，数据源为 flows 注册表（路由、探针、日志下拉、SPA 白名单都由它生成）。下方可改巡检/告警明细，与「告警 → 巡检配置」共用同一份配置，保存后下一轮探针生效。新增流程只需在 flows.py 加一行定义并新建对应 service 与模板。</p>
+{msg_html}
 {_try_run_html(try_res)}
-<div class="tbl-wrap" style="margin-top:0"><table>
-<thead><tr><th>流程</th><th>泛微主表</th><th>build 接口</th><th>缓存目录名 / URL 前缀</th><th>落盘目录</th><th>运维</th></tr></thead>
-<tbody>{body_rows}</tbody></table></div>"""
+<div class="cfggrid">{cards_html}</div>"""
     return _shell_html("services", body)
 
 
@@ -2049,7 +2185,7 @@ def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
             f'{escape(_ALERT_EVENT_LABEL.get(str(r.get("event") or ""), str(r.get("event") or "")))}</span></td>'
             f'<td>{escape(str(r.get("code") or "—"))}</td>'
             f'<td>{escape(str(r.get("stage") or "—"))}</td>'
-            f'<td>{"已通知" if r.get("notified") else "未通知"}</td>'
+            f'<td>{"已通知" if r.get("notified") else ("静默未发" if r.get("muted") else "未通知")}</td>'
             f'<td>{escape(str(r.get("detail") or "")[:120])}</td>'
             f'<td>{escape(str(r.get("operator") or "—"))}</td>'
             f'<td>{"已确认" if r.get("acked") or r.get("acked_at") else "—"}</td>'
@@ -2069,6 +2205,31 @@ def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
     opts_ev = "".join(
         f'<option value="{escape(k)}"{" selected" if k == ev else ""}>{escape(v)}</option>'
         for k, v in (("", "全部事件"),) + tuple((k, _ALERT_EVENT_LABEL[k]) for k in notify.EVENTS))
+
+    _mu = st.get("mute") or notify.get_mute()
+    if _mu.get("active"):
+        _mu_reason = f'，原因：{escape(str(_mu.get("reason") or ""))}' if _mu.get("reason") else ""
+        mute_html = (
+            f'<p class="hint" style="margin:0 0 10px;color:var(--tx2)"><span class="tag warn">告警静默中</span> '
+            f'至 {escape(str(_mu.get("until_text") or ""))}（剩余 {escape(str(_mu.get("left_text") or ""))}'
+            f'，操作人 {escape(str(_mu.get("operator") or "—"))}{_mu_reason}）· 期间告警照常记录但不发通知</p>'
+            f'<form method="post" action="/admin/alerts/mute" style="display:inline-flex;gap:8px;margin:0 0 12px">'
+            f'<input type="hidden" name="action" value="cancel" />'
+            f'<input type="hidden" name="next" value="alerts" />'
+            f'<button type="submit">取消静默</button></form>'
+        )
+    else:
+        _mute_btns = "".join(
+            f'<form method="post" action="/admin/alerts/mute" style="display:inline;margin:0 6px 0 0">'
+            f'<input type="hidden" name="action" value="mute" />'
+            f'<input type="hidden" name="minutes" value="{mins}" />'
+            f'<input type="hidden" name="next" value="alerts" />'
+            f'<button type="submit" style="background:var(--surface);color:var(--tx2);border:1px solid var(--line);padding:6px 12px;font-size:12px">{label}</button></form>'
+            for mins, label in ((30, "静默 30 分钟"), (60, "静默 1 小时"), (120, "静默 2 小时"))
+        )
+        mute_html = (
+            f'<p class="hint" style="margin:0 0 12px">告警静默（维护或发布时临时免打扰，到期自动恢复通知）：{_mute_btns}</p>'
+        )
 
     _en = env_vals.get("EXIT_OA_MSG_ENABLED", "") in ("1", "true", "on", "yes")
     cfg_card = f"""
@@ -2099,6 +2260,7 @@ def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
   <p style="margin:0 0 8px;font-size:13px;color:var(--tx)">{chan}</p>
   <p class="hint" style="margin:0 0 6px">{escape(rule_txt)}</p>
   <p class="hint" style="margin:0 0 12px">{escape(last_txt)}</p>
+  {mute_html}
   <form method="post" action="/admin/alerts/test" style="display:inline-flex;gap:10px;align-items:center;margin:0">
     <button type="submit">发送测试消息</button>
     <span class="hint" style="margin:0">未启用时空跑只记日志，不发外网请求。</span>
@@ -2132,7 +2294,9 @@ def _render_login_or_shell(data: dict) -> str:
     if tab == "dash":
         return _render_dash(data, frag=(request.args.get("frag") == "1"))
     if tab == "services":
-        return _render_services(data)
+        msg = (request.args.get("msg") or "").strip()
+        kind = "ok" if request.args.get("kind") == "ok" else "err"
+        return _render_services(data, msg=msg, msg_kind=kind)
     if tab == "logs":
         return _render_logs(data, request.args)
     if tab == "alerts":
@@ -2158,6 +2322,13 @@ def admin_login_page():
     if not is_admin_allowed():
         nxt = request.args.get("next") or "/admin/login"
         return render_login_page(nxt)
+    _tab_req = (request.args.get("tab") or "dash").strip().lower()
+    if request.args.get("probe") == "1" and _tab_req in ("", "dash") and request.args.get("frag") != "1":
+        # P0-2：大盘「立即检测」入口，同步跑一轮探针（日志页仍走自己的 probe=1 逻辑）
+        try:
+            get_health(force=True)
+        except Exception:
+            pass
     data = _build_dashboard_data()
     return _render_login_or_shell(data)
 
@@ -2318,13 +2489,20 @@ def admin_patrol_services():
     import console_config as _cc
 
     key = (request.form.get("service") or "").strip()
+    next_tab = (request.form.get("next") or "").strip()
+    wants_json = request.headers.get("Accept", "").find("application/json") >= 0
     if key not in _cc.SERVICE_KEYS:
+        if next_tab == "services" and not wants_json:
+            return _render_services(_build_dashboard_data(), msg="未知巡检项", msg_kind="err"), 400
         return _render_patrol("未知巡检项", "err"), 400
     ok, msg = _cc.save_section("services", {key: _svc_form_data(request.form)},
                                operator=_cfg_operator(), ip=request.remote_addr or "")
-    if ok:
-        return _render_patrol(f"巡检项 #{key} 配置已保存，下一轮探针生效。", "ok")
-    return _render_patrol(f"巡检项 #{key} 保存失败：{msg}", "err"), 400
+    if wants_json:
+        return jsonify({"ok": ok, "msg": msg, "service": key}), (200 if ok else 400)
+    text = (f"巡检项 #{key} 配置已保存，下一轮探针生效。" if ok else f"巡检项 #{key} 保存失败：{msg}")
+    if next_tab == "services":
+        return _render_services(_build_dashboard_data(), msg=text, msg_kind="ok" if ok else "err"), (200 if ok else 400)
+    return _render_patrol(text, "ok" if ok else "err"), (200 if ok else 400)
 
 
 @console_bp.route("/admin/alerts/patrol/reset", methods=["POST"])
@@ -2372,6 +2550,28 @@ def admin_patrol_export():
     fn = f"console_config_{time.strftime('%Y%m%d_%H%M%S')}.json"
     return Response(_cc.export_config(), mimetype="application/json; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+@console_bp.route("/admin/alerts/mute", methods=["POST"])
+def admin_alerts_mute():
+    """P0-1 告警静默窗口：action=mute(+minutes 1~1440) 开启，action=cancel 取消。写运维审计。"""
+    guard = _alerts_write_guard()
+    if guard is not None:
+        return guard
+    import notify
+
+    action = (request.form.get("action") or "").strip()
+    nxt = (request.form.get("next") or "").strip()
+    tab = nxt if nxt in ("dash", "alerts") else "alerts"
+    if action == "cancel":
+        ok, msg = notify.clear_mute(operator=_cfg_operator())
+    else:
+        ok, msg = notify.set_mute(request.form.get("minutes"), operator=_cfg_operator(),
+                                  reason=request.form.get("reason") or "")
+    _record_ops_event("alert_mute", ok, f"action={action or 'mute'} · {msg}", operator=_cfg_operator())
+    if request.headers.get("Accept", "").find("application/json") >= 0:
+        return jsonify({"ok": ok, "msg": msg, "mute": notify.get_mute()}), (200 if ok else 400)
+    return redirect(f"/admin/login?tab={tab}")
 
 
 @console_bp.route("/admin/alerts/templates/save", methods=["POST"])
