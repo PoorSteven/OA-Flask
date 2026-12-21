@@ -3069,11 +3069,24 @@ try:
     # ---- 页面渲染：大盘顶栏与告警页的静默控件 / 立即检测
     _r = _c31.get("/admin/login?tab=dash")
     _h31 = _r.get_data(as_text=True)
-    check("大盘顶栏含「立即检测」与三个静默按钮",
+    check("大盘顶栏含「立即检测」与静默表单（时长下拉 + 原因输入框）",
           _r.status_code == 200 and "/admin/login?tab=dash&probe=1" in _h31
           and 'action="/admin/alerts/mute"' in _h31 and "静默 30 分钟" in _h31
-          and "静默 1 小时" in _h31 and "静默 2 小时" in _h31, "")
-    check("大盘 frag=1 片段同样带控制条", "静默 30 分钟" in _c31.get("/admin/login?tab=dash&frag=1").get_data(as_text=True), "")
+          and "静默 1 小时" in _h31 and "静默 2 小时" in _h31
+          and '<select name="minutes"' in _h31 and 'name="reason"' in _h31
+          and 'maxlength="100"' in _h31 and "开启静默" in _h31, "")
+    check("大盘 frag=1 片段同样带控制条", "开启静默" in _c31.get("/admin/login?tab=dash&frag=1").get_data(as_text=True), "")
+    _r = _c31.post("/admin/alerts/mute", data={"action": "mute", "minutes": "60", "next": "dash",
+                                               "reason": "发布上线，临时免打扰"}, follow_redirects=False)
+    check("大盘表单提交 reason 后静默生效并落盘",
+          _r.status_code == 302 and _notify.get_mute()["active"] is True
+          and _notify.get_mute()["reason"] == "发布上线，临时免打扰", _notify.get_mute())
+    _r = _c31.post("/admin/alerts/mute", data={"action": "mute", "minutes": "60", "next": "dash",
+                                               "reason": "x" * 150}, follow_redirects=False)
+    check("reason 超 100 字截断后落盘", len(_notify.get_mute()["reason"]) == 100, len(_notify.get_mute()["reason"]))
+    _h31r = _c31.get("/admin/login?tab=dash").get_data(as_text=True)
+    check("静默中大盘回显原因", "发布上线，临时免打扰" in _h31r or "x" * 100 in _h31r, "")
+    _notify.clear_mute()
     _notify.set_mute(30, operator="张三", reason="维护")
     _r = _c31.get("/admin/login?tab=dash")
     _h31m = _r.get_data(as_text=True)
@@ -3087,9 +3100,11 @@ try:
     check("告警表格对静默事件显示「静默未发」", "静默未发" in _h31a, "")
     _notify.clear_mute()
     _h31a2 = _c31.get("/admin/login?tab=alerts").get_data(as_text=True)
-    check("告警页未静默时显示三个静默按钮",
+    check("告警页未静默时显示静默表单（时长下拉 + 原因输入框）",
           all(t in _h31a2 for t in ("静默 30 分钟", "静默 1 小时", "静默 2 小时"))
-          and 'action="/admin/alerts/mute"' in _h31a2, "")
+          and 'action="/admin/alerts/mute"' in _h31a2
+          and '<select name="minutes"' in _h31a2 and 'name="reason"' in _h31a2
+          and 'maxlength="100"' in _h31a2, "")
 
     # ---- P0-2 大盘立即检测：只有 tab=dash&probe=1 且非 frag 才强制跑一轮
     _gh_calls = []

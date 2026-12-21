@@ -1169,15 +1169,19 @@ def _dash_controls_html(checked_at: str) -> str:
             f'<button type="submit" class="mini">取消静默</button></form>'
         )
     else:
-        btns = "".join(
-            f'<form method="post" action="/admin/alerts/mute" style="display:inline;margin:0">'
-            f'<input type="hidden" name="action" value="mute" />'
-            f'<input type="hidden" name="minutes" value="{mins}" />'
-            f'<input type="hidden" name="next" value="dash" />'
-            f'<button type="submit" class="mini">{label}</button></form>'
+        opts = "".join(
+            f'<option value="{mins}">{label}</option>'
             for mins, label in ((30, "静默 30 分钟"), (60, "静默 1 小时"), (120, "静默 2 小时"))
         )
-        mute_part = f'<span class="hint" style="margin:0">告警静默：</span>{btns}'
+        mute_part = (
+            f'<form method="post" action="/admin/alerts/mute" style="display:inline-flex;gap:8px;align-items:center;margin:0">'
+            f'<input type="hidden" name="action" value="mute" />'
+            f'<input type="hidden" name="next" value="dash" />'
+            f'<span class="hint" style="margin:0">告警静默：</span>'
+            f'<select name="minutes" aria-label="静默时长">{opts}</select>'
+            f'<input type="text" name="reason" maxlength="100" placeholder="原因（选填）" aria-label="静默原因" style="width:150px" />'
+            f'<button type="submit" class="mini">开启静默</button></form>'
+        )
     return (
         f'<div class="card" style="margin-bottom:12px;padding:12px 18px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">'
         f'<a class="mini" href="/admin/login?tab=dash&probe=1" style="padding:7px 14px">立即检测</a>'
@@ -2219,16 +2223,18 @@ def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
             f'<button type="submit">取消静默</button></form>'
         )
     else:
-        _mute_btns = "".join(
-            f'<form method="post" action="/admin/alerts/mute" style="display:inline;margin:0 6px 0 0">'
-            f'<input type="hidden" name="action" value="mute" />'
-            f'<input type="hidden" name="minutes" value="{mins}" />'
-            f'<input type="hidden" name="next" value="alerts" />'
-            f'<button type="submit" style="background:var(--surface);color:var(--tx2);border:1px solid var(--line);padding:6px 12px;font-size:12px">{label}</button></form>'
+        _mute_opts = "".join(
+            f'<option value="{mins}">{label}</option>'
             for mins, label in ((30, "静默 30 分钟"), (60, "静默 1 小时"), (120, "静默 2 小时"))
         )
         mute_html = (
-            f'<p class="hint" style="margin:0 0 12px">告警静默（维护或发布时临时免打扰，到期自动恢复通知）：{_mute_btns}</p>'
+            f'<form method="post" action="/admin/alerts/mute" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 12px">'
+            f'<input type="hidden" name="action" value="mute" />'
+            f'<input type="hidden" name="next" value="alerts" />'
+            f'<span class="hint" style="margin:0">告警静默（维护或发布时临时免打扰，到期自动恢复通知）：</span>'
+            f'<select name="minutes" aria-label="静默时长">{_mute_opts}</select>'
+            f'<input type="text" name="reason" maxlength="100" placeholder="原因（选填，≤100 字）" aria-label="静默原因" style="width:200px" />'
+            f'<button type="submit" style="padding:6px 12px;font-size:12px">开启静默</button></form>'
         )
 
     _en = env_vals.get("EXIT_OA_MSG_ENABLED", "") in ("1", "true", "on", "yes")
