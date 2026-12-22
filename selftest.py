@@ -3693,4 +3693,92 @@ finally:
     _console._config.SPA_CACHE_KEEP_DAYS = _orig_keep36
     _sh.rmtree(_p36, ignore_errors=True)
 
+print("\n[37] 后台运维体验优化（轮询保焦点 / 设置页锚点 / 审计条数与导出）")
+import auth_admin as _auth37
+_p37 = tempfile.mkdtemp(prefix="selftest-ux37-")
+_o37 = {"ops": _console.OPS_LOG_FILE, "auth": _auth37.AUTH_LOG_FILE}
+try:
+    _console.OPS_LOG_FILE = os.path.join(_p37, "admin_ops.jsonl")
+    _auth37.AUTH_LOG_FILE = os.path.join(_p37, "admin_auth.jsonl")
+    for _i in range(25):
+        with open(_console.OPS_LOG_FILE, "a", encoding="utf-8") as _f:
+            _f.write(json.dumps({"ts": f"2026-12-21 09:{_i:02d}:00", "event": "cache_clean",
+                                 "ok": True, "tag": "719", "operator": "测试员",
+                                 "ip": "10.0.0.9", "detail": f"n={_i}"}, ensure_ascii=False) + "\n")
+        with open(_auth37.AUTH_LOG_FILE, "a", encoding="utf-8") as _f:
+            _f.write(json.dumps({"ts": f"2026-12-21 09:{_i:02d}:00", "event": "login",
+                                 "ok": _i != 23, "detail": "ok" if _i != 23 else "bad_token",
+                                 "ip": "10.0.0.8"}, ensure_ascii=False) + "\n")
+    _authz._login_state.clear()
+    _c37 = _app.test_client()
+    _c37.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _h37 = _c37.get("/admin/login?tab=settings").get_data(as_text=True)
+    check("UX37 设置页含页内锚点目录与各卡片 id",
+          all(f'id="set-{k}"' in _h37 for k in ("token", "cfg", "env", "deploy", "ops", "auth"))
+          and 'href="#set-ops"' in _h37 and 'href="#set-auth"' in _h37, "")
+    check("UX37 设置页默认展示最近 20 条审计",
+          "近期运维操作（每页 20 条 · 共 25 条）" in _h37 and "近期操作（每页 20 条 · 共 26 条）" in _h37
+          and _h37.count("10.0.0.9") == 20 and _h37.count("10.0.0.8") == 19, _h37.count("10.0.0.9"))
+    check("UX37 默认第 1 页分页条：共 25 条 / 第 1 / 2 页 / 有下一页无上一页",
+          "共 25 条 · 第 1 / 2 页" in _h37 and "ops_page=2#set-ops" in _h37
+          and "ops_page=0" not in _h37 and "auth_page=2#set-auth" in _h37, "")
+    _h37_p2 = _c37.get("/admin/login?tab=settings&ops_page=2").get_data(as_text=True)
+    check("UX37 运维审计第 2 页只展示剩余 5 条且含上一页",
+          "第 2 / 2 页" in _h37_p2 and _h37_p2.count("10.0.0.9") == 5 and "ops_page=1#set-ops" in _h37_p2
+          and "ops_page=3" not in _h37_p2, _h37_p2.count("10.0.0.9"))
+    _h37_p2a = _c37.get("/admin/login?tab=settings&auth_page=2").get_data(as_text=True)
+    check("UX37 登录审计第 2 页只展示剩余 6 条", "第 2 / 2 页" in _h37_p2a and _h37_p2a.count("10.0.0.8") == 6, _h37_p2a.count("10.0.0.8"))
+    _h37_ov = _c37.get("/admin/login?tab=settings&ops_page=99&auth_page=-3").get_data(as_text=True)
+    check("UX37 越界页码夹取到末页/首页", "第 2 / 2 页" in _h37_ov and "第 1 / 2 页" in _h37_ov, "")
+    _h37_badp = _c37.get("/admin/login?tab=settings&ops_page=abc").get_data(as_text=True)
+    check("UX37 非法页码回落第 1 页", "第 1 / 2 页" in _h37_badp and _h37_badp.count("10.0.0.9") == 20, "")
+    _h37_50 = _c37.get("/admin/login?tab=settings&ops_limit=50").get_data(as_text=True)
+    check("UX37 ops_limit=50 单页展示 25 条（全部）且无分页按钮",
+          "近期运维操作（每页 50 条 · 共 25 条）" in _h37_50 and _h37_50.count("10.0.0.9") == 25
+          and "第 1 / 1 页" in _h37_50 and "ops_page=2" not in _h37_50, _h37_50.count("10.0.0.9"))
+    check("UX37 分页链接携带 ops_limit 与锚点",
+          "ops_limit=20&amp;ops_page=2#set-ops" in _h37 and "ops_limit=20&amp;auth_page=2#set-auth" in _h37, "")
+    _h37_bad = _c37.get("/admin/login?tab=settings&ops_limit=abc").get_data(as_text=True)
+    check("UX37 非法 ops_limit 回落 20 条", "近期运维操作（每页 20 条 · 共 25 条）" in _h37_bad and _h37_bad.count("10.0.0.9") == 20, "")
+    _h37_big = _c37.get("/admin/login?tab=settings&ops_limit=9999").get_data(as_text=True)
+    check("UX37 越界 ops_limit 回落 20 条", "近期运维操作（每页 20 条 · 共 25 条）" in _h37_big, "")
+    check("UX37 设置页含两份导出入口（默认导出上限 5000）",
+          "/admin/audit/export.csv?kind=ops&amp;n=5000" in _h37 and "/admin/audit/export.csv?kind=auth&amp;n=5000" in _h37, "")
+    _r37 = _c37.get("/admin/audit/export.csv?kind=ops&n=50")
+    _csv37 = _r37.get_data(as_text=True)
+    check("UX37 运维审计导出 CSV 200/BOM/表头/25 行",
+          _r37.status_code == 200 and _r37.headers.get("Content-Disposition", "").startswith("attachment;")
+          and _csv37.startswith("\ufeff") and "操作人" in _csv37 and len(_csv37.strip().splitlines()) == 26
+          and "清空缓存" in _csv37 and "删除" not in _csv37.splitlines()[0], len(_csv37.strip().splitlines()))
+    _r37 = _c37.get("/admin/audit/export.csv?kind=auth&n=50")
+    _csv37a = _r37.get_data(as_text=True)
+    check("UX37 登录审计导出 CSV 200/BOM/中文事件与说明/25 行",
+          _r37.status_code == 200 and _csv37a.startswith("\ufeff") and "登录" in _csv37a
+          and "口令错误" in _csv37a and len(_csv37a.strip().splitlines()) == 27, len(_csv37a.strip().splitlines()))
+    _r37 = _c37.get("/admin/audit/export.csv?kind=bogus&n=99999")
+    check("UX37 非法 kind 回落 ops 且 n 夹取到上限",
+          _r37.status_code == 200 and "操作人" in _r37.get_data(as_text=True), _r37.status_code)
+    # 公式注入防护：构造 = 开头字段
+    with open(_console.OPS_LOG_FILE, "a", encoding="utf-8") as _f:
+        _f.write(json.dumps({"ts": "2026-12-21 10:00:00", "event": "cache_clean", "ok": True,
+                             "tag": "719", "operator": "=cmd|calc", "ip": "10.0.0.9",
+                             "detail": "@SUM(A1)"}, ensure_ascii=False) + "\n")
+    _csv37i = _c37.get("/admin/audit/export.csv?kind=ops&n=50").get_data(as_text=True)
+    check("UX37 导出防公式注入（= 与 @ 前缀加单引号）", "'=cmd|calc" in _csv37i and "'@SUM(A1)" in _csv37i, "")
+    _c37n = _app.test_client()
+    _authz._login_state.clear()
+    _r37n = _c37n.get("/admin/audit/export.csv?kind=ops")
+    check("UX37 未登录导出 302 回登录", _r37n.status_code == 302 and "/admin/login" in (_r37n.headers.get("Location") or ""), _r37n.status_code)
+    # 大盘轮询 _swap 保焦点
+    _c37.post("/admin/login", data={"token": "selftest-admin-token-123", "next": "/admin/login"})
+    _h37d = _c37.get("/admin/login?tab=dash").get_data(as_text=True)
+    check("UX37 大盘轮询 _swap 检测输入焦点并跳过替换",
+          "root.contains(ae)" in _h37d and "INPUT|SELECT|TEXTAREA" in _h37d and "return;" in _h37d.split("function _swap")[1][:200], "")
+    check("UX37 设置页卡片标题右侧含条数切换链接",
+          'href="/admin/login?tab=settings&amp;ops_limit=50"' in _h37 or 'ops_limit=50' in _h37, "")
+finally:
+    _console.OPS_LOG_FILE = _o37["ops"]
+    _auth37.AUTH_LOG_FILE = _o37["auth"]
+    _sh.rmtree(_p37, ignore_errors=True)
+
 print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))

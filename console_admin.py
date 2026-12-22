@@ -127,14 +127,15 @@ def _foot_deploy_text() -> str:
     r = rows[0]
     return f'最近发布 {r.get("ts") or "—"} · {r.get("operator") or "—"}'
 
-def read_ops_audit(limit: int = 20) -> list:
-    """读 logs/admin_ops.jsonl 末尾 limit 条（新→旧）；缺失/坏行跳过。"""
+def _read_jsonl_rev(path: str, offset: int = 0, limit: int = 20):
+    """读 jsonl 尾部倒序的 [offset, offset+limit) 区间，返回 (rows, total)；缺失/坏行跳过、不抛异常。"""
+    # ponytail: 每次全量读入内存做切片；审计文件超过 ~10 万行再改按字节偏移倒读。
     try:
-        with open(OPS_LOG_FILE, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             lines = f.readlines()
     except OSError:
-        return []
-    out = []
+        return [], 0
+    rows = []
     for line in reversed(lines):
         line = line.strip()
         if not line:
@@ -144,10 +145,12 @@ def read_ops_audit(limit: int = 20) -> list:
         except (ValueError, TypeError):
             continue
         if isinstance(item, dict):
-            out.append(item)
-        if len(out) >= limit:
-            break
-    return out
+            rows.append(item)
+    return rows[offset:offset + limit], len(rows)
+
+def read_ops_audit(limit: int = 20) -> list:
+    """读 logs/admin_ops.jsonl 末尾 limit 条（新→旧）；缺失/坏行跳过。"""
+    return _read_jsonl_rev(OPS_LOG_FILE, 0, limit)[0]
 
 def _realpath(path: str) -> str:
     return os.path.normcase(os.path.realpath(os.path.abspath(path)))
@@ -407,26 +410,7 @@ def _ops_detail_text(a: dict) -> str:
 def _read_admin_audit(limit: int = 20) -> list:
     """读 logs/admin_auth.jsonl 末尾 limit 条（新→旧）；文件缺失/坏行跳过，不抛异常。"""
     import auth_admin as _auth
-    path = _auth.AUTH_LOG_FILE
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except OSError:
-        return []
-    out = []
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            item = json.loads(line)
-        except (ValueError, TypeError):
-            continue
-        if isinstance(item, dict):
-            out.append(item)
-        if len(out) >= limit:
-            break
-    return out
+    return _read_jsonl_rev(_auth.AUTH_LOG_FILE, 0, limit)[0]
 
 
 def _fmt_uptime(seconds: float) -> str:
@@ -1033,6 +1017,10 @@ a.mini.danger:hover{background:var(--bad);color:#fff;border-color:var(--bad)}
 .banner{background:var(--warn-soft);border:1px solid var(--warn-border);color:var(--banner-tx);border-radius:var(--radius);padding:11px 16px;margin-bottom:14px;font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .banner a{background:var(--banner-btn-bg);color:#1f1300;border-radius:var(--radius-sm);padding:6px 14px;font-weight:700;white-space:nowrap}
 .cfgtbl code{word-break:break-all}
+[id^="set-"]{scroll-margin-top:72px}
+.setnav{margin-bottom:14px}
+.setnav a{padding:4px 11px;font-size:12px}
+.card h3 span{display:inline-flex;gap:6px;align-items:center;font-weight:500}
 .audit-ev{font-weight:600;color:var(--tx)}
 .audit-ok{color:var(--ok)}.audit-bad{color:var(--bad)}
 .msg{padding:10px 13px;border-radius:var(--radius-sm);font-size:13px;margin-top:14px;font-weight:600}
@@ -1428,6 +1416,8 @@ def _render_dash(data: dict, frag: bool = False) -> str:
 var _sig='',_busy=false,_tp=location.search.indexOf('trend=7d')>=0?'&trend=7d':'';
 function _stamp(){var e=document.getElementById('refreshedAt');if(e){var d=new Date();e.textContent='异步刷新 30 秒 · 数据时间 '+d.toTimeString().slice(0,8);}}
 function _swap(sig){
+  var root=document.getElementById('dashRoot'),ae=document.activeElement;
+  if(root&&ae&&root.contains(ae)&&/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName))return;
   _busy=true;
   fetch('/admin/login?tab=dash&frag=1'+_tp,{headers:{'Accept':'text/html'}}).then(function(r){
     if(!r.ok)throw new Error('auth');return r.text();
@@ -1767,11 +1757,86 @@ def _env_rows() -> list:
     return [(k, escape(str(v))) for k, v in raw]
 
 
-def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
+_AUDIT_LIMITS = (20, 50, 200)
+_AUDIT_EXPORT_MAX = 5000
+
+def _audit_limit_links(limit: int) -> str:
+    return "".join(
+        f'<a class="mini{" on" if n == limit else ""}" href="/admin/login?tab=settings&amp;ops_limit={n}">每页 {n} 条</a>'
+        for n in _AUDIT_LIMITS
+    )
+
+def _read_jsonl_page(path: str, page: int, limit: int):
+    """读 jsonl 尾部倒序的第 page 页（从 1 起），返回 (rows, total, page, pages)；越界夹取。"""
+    rows, total = _read_jsonl_rev(path, 0, 10 ** 9)
+    pages = max(1, (total + limit - 1) // limit)
+    page = max(1, min(page, pages))
+    return rows[(page - 1) * limit: page * limit], total, page, pages
+
+def _ops_audit_page(page: int, limit: int):
+    return _read_jsonl_page(OPS_LOG_FILE, page, limit)
+
+def _auth_audit_page(page: int, limit: int):
+    import auth_admin as _auth
+    return _read_jsonl_page(_auth.AUTH_LOG_FILE, page, limit)
+
+def _audit_pager(anchor: str, param: str, page: int, pages: int, total: int, limit: int) -> str:
+    """审计表分页条：共 N 条 · 第 x/y 页 + 上一页/下一页（同页内跳转，带锚点）。"""
+    if total <= 0:
+        return ""
+    base = f'/admin/login?tab=settings&amp;ops_limit={limit}&amp;{param}='
+    bits = [f'<span class="hint" style="margin:0">共 {total} 条 · 第 {page} / {pages} 页</span>']
+    if page > 1:
+        bits.append(f'<a class="mini" href="{base}{page - 1}{anchor}">上一页</a>')
+    if page < pages:
+        bits.append(f'<a class="mini" href="{base}{page + 1}{anchor}">下一页</a>')
+    return '<div class="audit-pager" style="display:flex;gap:8px;align-items:center;margin:0 0 10px;flex-wrap:wrap">' + "".join(bits) + "</div>"
+
+def _audit_export_csv(kind: str, limit: int) -> Response:
+    """运维/登录审计导出 CSV（BOM + 防公式注入，只读，不落盘）。"""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    if kind == "auth":
+        w.writerow(("时间", "事件", "来源IP", "结果", "说明"))
+        for a in _read_admin_audit(limit):
+            w.writerow([
+                _csv_safe(a.get("ts")),
+                _csv_safe(_AUDIT_EVENT_LABEL.get(str(a.get("event") or ""), str(a.get("event") or ""))),
+                _csv_safe(a.get("ip") or "—"),
+                "成功" if a.get("ok") else "失败",
+                _csv_safe(_AUDIT_DETAIL_LABEL.get(str(a.get("detail") or ""), str(a.get("detail") or ""))),
+            ])
+    else:
+        w.writerow(("时间", "操作", "流程", "操作人", "来源IP", "结果", "说明"))
+        for a in read_ops_audit(limit):
+            w.writerow([
+                _csv_safe(a.get("ts")),
+                _csv_safe(_AUDIT_EVENT_LABEL.get(str(a.get("event") or ""), str(a.get("event") or ""))),
+                _csv_safe(a.get("tag") or "—"),
+                _csv_safe(a.get("operator") or "—"),
+                _csv_safe(a.get("ip") or "—"),
+                "成功" if a.get("ok") else "失败",
+                _csv_safe(_ops_detail_text(a)),
+            ])
+    fn = f"audit_{kind}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+def _render_settings(msg: str = "", msg_kind: str = "err", ops_limit: int = 20,
+                     ops_page: int = 1, auth_page: int = 1) -> str:
     from auth_admin import current_token
     tok = current_token()
+    if ops_limit not in _AUDIT_LIMITS:
+        ops_limit = 20
     state = "已设置口令" if tok else "尚未设置口令（当前后台不校验登录，内网可直接进）"
     msg_html = f'<div class="msg {escape(msg_kind)}">{escape(msg)}</div>' if msg else ""
+    limit_links = _audit_limit_links(ops_limit)
+    setnav = (
+        '<nav class="subtabs setnav" aria-label="设置页目录">'
+        '<a href="#set-token">修改口令</a><a href="#set-cfg">生效配置</a><a href="#set-env">运行环境</a>'
+        '<a href="#set-deploy">发布记录</a><a href="#set-ops">运维操作</a><a href="#set-auth">近期操作</a>'
+        '</nav>'
+    )
 
     cfg_rows = "\n".join(
         f'<tr><th scope="row" style="width:180px">{escape(k)}</th><td>{v}</td></tr>'
@@ -1794,7 +1859,7 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
     else:
         deploy_rows = '<tr><td colspan="4" class="empty">暂无发布记录</td></tr>'
 
-    ops = read_ops_audit(20)
+    ops, ops_total, ops_page, ops_pages = _ops_audit_page(ops_page, ops_limit)
     if ops:
         ops_rows = "\n".join(
             f'<tr><td>{escape(str(a.get("ts") or ""))}</td>'
@@ -1808,8 +1873,9 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
         )
     else:
         ops_rows = '<tr><td colspan="7" class="empty">暂无记录</td></tr>'
+    ops_pager = _audit_pager("#set-ops", "ops_page", ops_page, ops_pages, ops_total, ops_limit)
 
-    audit = _read_admin_audit(20)
+    audit, auth_total, auth_page, auth_pages = _auth_audit_page(auth_page, ops_limit)
     if audit:
         audit_rows = "\n".join(
             f'<tr><td>{escape(str(a.get("ts") or ""))}</td>'
@@ -1821,9 +1887,11 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
         )
     else:
         audit_rows = '<tr><td colspan="5" class="empty">暂无记录</td></tr>'
+    auth_pager = _audit_pager("#set-auth", "auth_page", auth_page, auth_pages, auth_total, ops_limit)
 
     body = f"""
-<div class="card" style="max-width:520px">
+{setnav}
+<div class="card" id="set-token" style="max-width:520px">
   <h3>修改后台口令</h3>
   <p class="hint" style="margin:0 0 6px">当前状态：{escape(state)}。改口令会同步更新 .env 的 EXIT_PERMIT_API_TOKEN 并让已登录的旧会话全部失效（需要重新登录），OA 调用方也要换用新 Token。</p>
   <form class="stack" method="post" action="/admin/change-token">
@@ -1839,19 +1907,19 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
   <p class="hint">修改成功后全部旧会话失效，需用新口令重新登录。</p>
 </div>
 
-<div class="card" style="margin-top:16px">
+<div class="card" id="set-cfg" style="margin-top:16px">
   <h3>当前生效配置（只读）</h3>
   <p class="hint" style="margin:0 0 10px">配置在进程启动时从 .env 读取；修改 .env 后需重启 worker 才生效。口令只展示长度/空白/#/引号特征，不显示明文。</p>
   <div class="tbl-wrap cfgtbl" style="margin-top:0"><table><tbody>{cfg_rows}</tbody></table></div>
 </div>
 
-<div class="card" style="margin-top:16px">
+<div class="card" id="set-env" style="margin-top:16px">
   <h3>运行环境（只读）</h3>
   <p class="hint" style="margin:0 0 10px">宿主机 CPU/内存/磁盘/负载/进程与日志目录汇总（R-15，采样缓存 5 秒）。只展示汇总数值，不包含环境变量、命令行与口令。</p>
   <div class="tbl-wrap cfgtbl" style="margin-top:0"><table><tbody>{env_rows}</tbody></table></div>
 </div>
 
-<div class="card" style="margin-top:16px">
+<div class="card" id="set-deploy" style="margin-top:16px">
   <h3>发布记录（最近 10 条）</h3>
   <p class="hint" style="margin:0 0 10px">来源 logs/deploy.jsonl；deploy.ps1 / reload.sh 重启成功后自动追加（时间/版本/提交号/操作人），只读。</p>
   <div class="tbl-wrap" style="margin-top:0"><table>
@@ -1859,17 +1927,19 @@ def _render_settings(msg: str = "", msg_kind: str = "err") -> str:
     <tbody>{deploy_rows}</tbody></table></div>
 </div>
 
-<div class="card" style="margin-top:16px">
-  <h3>近期运维操作（最近 20 条）</h3>
-  <p class="hint" style="margin:0 0 10px">来源 logs/admin_ops.jsonl（清空缓存等带审计的写操作），只读。</p>
+<div class="card" id="set-ops" style="margin-top:16px">
+  <h3>近期运维操作（每页 {ops_limit} 条 · 共 {ops_total} 条）<span>{limit_links}<a class="mini" href="/admin/audit/export.csv?kind=ops&amp;n={_AUDIT_EXPORT_MAX}">导出 CSV</a></span></h3>
+  <p class="hint" style="margin:0 0 10px">来源 logs/admin_ops.jsonl（清空缓存等带审计的写操作），只读。新→旧排列，导出最多 {_AUDIT_EXPORT_MAX} 条。</p>
+  {ops_pager}
   <div class="tbl-wrap" style="margin-top:0"><table>
     <thead><tr><th>时间</th><th>操作</th><th>流程</th><th>操作人</th><th>来源 IP</th><th>结果</th><th>说明</th></tr></thead>
     <tbody>{ops_rows}</tbody></table></div>
 </div>
 
-<div class="card" style="margin-top:16px">
-  <h3>近期操作（最近 20 条）</h3>
-  <p class="hint" style="margin:0 0 10px">来源 logs/admin_auth.jsonl，仅登录/退出/改口令记录，只读。</p>
+<div class="card" id="set-auth" style="margin-top:16px">
+  <h3>近期操作（每页 {ops_limit} 条 · 共 {auth_total} 条）<span>{limit_links}<a class="mini" href="/admin/audit/export.csv?kind=auth&amp;n={_AUDIT_EXPORT_MAX}">导出 CSV</a></span></h3>
+  <p class="hint" style="margin:0 0 10px">来源 logs/admin_auth.jsonl，仅登录/退出/改口令记录，只读。新→旧排列，导出最多 {_AUDIT_EXPORT_MAX} 条。</p>
+  {auth_pager}
   <div class="tbl-wrap" style="margin-top:0"><table>
     <thead><tr><th>时间</th><th>事件</th><th>来源 IP</th><th>结果</th><th>说明</th></tr></thead>
     <tbody>{audit_rows}</tbody></table></div>
@@ -2558,7 +2628,19 @@ def _render_login_or_shell(data: dict) -> str:
         if sub == "templates":
             return _render_templates(msg, kind)
         return _render_alerts()
-    return _render_settings()
+    try:
+        ops_limit = int(request.args.get("ops_limit") or 20)
+    except (TypeError, ValueError):
+        ops_limit = 20
+    try:
+        ops_page = int(request.args.get("ops_page") or 1)
+    except (TypeError, ValueError):
+        ops_page = 1
+    try:
+        auth_page = int(request.args.get("auth_page") or 1)
+    except (TypeError, ValueError):
+        auth_page = 1
+    return _render_settings(ops_limit=ops_limit, ops_page=ops_page, auth_page=auth_page)
 
 
 # ============================ 路由 ============================
@@ -2837,6 +2919,21 @@ def admin_history_export():
         limit = _HIST_LIMIT_DEFAULT
     return _history_csv(_history_rows(limit))
 
+
+@console_bp.route("/admin/audit/export.csv", methods=["GET"])
+def admin_audit_export():
+    """运维/登录审计导出 CSV（只读 jsonl，不落盘），登录守卫同页面。"""
+    if not is_admin_allowed():
+        return redirect("/admin/login")
+    kind = (request.args.get("kind") or "ops").strip().lower()
+    if kind not in ("ops", "auth"):
+        kind = "ops"
+    try:
+        n = int(request.args.get("n") or 200)
+    except (TypeError, ValueError):
+        n = 200
+    n = max(1, min(n, _AUDIT_EXPORT_MAX))
+    return _audit_export_csv(kind, n)
 
 @console_bp.route("/admin/alerts/mute", methods=["POST"])
 def admin_alerts_mute():

@@ -489,7 +489,9 @@ v1.1 新增 R-12 ~ R-16 约 4.1 人日（均为 P1）。
 | M6 | R-16 配置存储 + R-13 巡检配置 + R-14 消息模板（1.8d） | 次数/时间点/巡检项/模板可保存即时生效、非法输入 400、恢复默认与审计通过｜**已完成**：R-16 19 条 + R-13 40 条 + R-14 29 条，全量 471 PASS |
 | M7 ✅ 已完成 | R-15 服务器运行状态看板（0.8d） | 大盘与设置页显示 CPU/内存/磁盘/进程，Windows 与 Linux 各手测一次；selftest [29] 39 条，全量 510 PASS |
 
-每阶段结束统一跑：`python -m compileall -q app.py auth_admin.py console_admin.py probe.py notify.py sysmon.py` + `python selftest.py` 全过（当前 699 PASS / 0 FAIL） + `python probe.py`，并提交一次 git（一次提交一件事）。
+每阶段结束统一跑：`python -m compileall -q app.py auth_admin.py console_admin.py probe.py notify.py sysmon.py` + `python selftest.py` 全过（当前 718 PASS / 0 FAIL） + `python probe.py`，并提交一次 git（一次提交一件事）。
+
+**后续增强（M15，已完成）**：运维体验优化。① 大盘 30s 局部刷新 `_swap` 先判断 `document.activeElement`，焦点落在 `#dashRoot` 内的 INPUT/SELECT/TEXTAREA 时跳过本次替换（静默原因/时长输入不被吞）；② 设置页顶部加页内锚点目录（`#set-token` `#set-cfg` `#set-env` `#set-deploy` `#set-ops` `#set-auth`），卡片 `scroll-margin-top:72px` 避免被 sticky 顶栏遮挡；③ 近期运维操作 / 近期操作两张审计表支持 `?tab=settings&ops_limit=20|50|200`（非法/越界回落 20）分页（`ops_page` / `auth_page`，越界夹取到首末页，非法回落 1，链接带 `#set-ops` / `#set-auth` 锚点），标题右侧加每页条数切换与「导出 CSV」（默认 `n=5000`）；新增只读路由 `GET /admin/audit/export.csv?kind=ops|auth&n=N`（BOM、`_csv_safe` 防公式注入、未登录 302、`n` 夹取 1~5000，非法 kind 回落 ops）；④ `docs/expansion-roadmap.md` 旧计数 377 → 718。selftest [37] 19 条，全量 718 PASS。
 
 **后续增强（M8，已完成）**：P0-1 告警静默窗口（维护/发版免打扰）+ P0-2 大盘「立即检测」（`?tab=dash&probe=1` 同步跑一轮探针）。selftest [31] 39 条，全量 601 PASS。
 
