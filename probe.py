@@ -269,17 +269,26 @@ def _history_entry(data: dict) -> dict:
     }
 
 def _append_history(data: dict) -> None:
-    """追加一行到 probe_history.jsonl，超过 MAX_HISTORY_LINES 保留最近若干行。"""
+    """追加一行到 probe_history.jsonl，超 MAX_HISTORY_LINES 保留最近若干行。
+
+    先用字节级数换行判断是否需要裁剪：普通轮次只多一次字节读，不建 2000 个
+    str 对象、不做整文件重写。探针每几分钟一轮，省下的都是纯开销。
+    """
     os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
     with open(HISTORY_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(_history_entry(data), ensure_ascii=False) + "\n")
-    with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-    if len(lines) > MAX_HISTORY_LINES:
+    try:
+        with open(HISTORY_FILE, "rb") as f:
+            if f.read().count(b"\n") <= MAX_HISTORY_LINES:
+                return
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            lines = f.readlines()
         tmp = f"{HISTORY_FILE}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.writelines(lines[-MAX_HISTORY_LINES:])
         os.replace(tmp, HISTORY_FILE)
+    except OSError:
+        pass
 
 def read_history(limit: int = 10) -> list:
     """读最近 limit 轮探针历史（旧→新），坏行跳过；无文件返回 []。"""

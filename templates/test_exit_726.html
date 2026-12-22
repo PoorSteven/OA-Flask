@@ -178,7 +178,7 @@
    *   明细 wzmc 物资名称 · ggxh 规格型号 · dw 单位 · sl 数量
    *        djy 单价(元) · jey 金额(元) · bz 备注
    * 页面只展示门卫核验需要的字段；khmc / xsht / xgfj 仍随数据传递但不渲染。
-   * 测试开关：?state=void|verified|expired  ?empty=1  ?requestid=xxxx
+   * 测试开关：?state=void|verified|expired  ?empty=1（仅在无数据岛时生效）
    */
   var DEMO = {
     requestid: '71007',
@@ -220,9 +220,7 @@
     return o;
   })();
 
-  var API = QS.api || window.FORM_API || '';
-
-  /* -------- 取数：数据岛 → 地址栏演示参数 → ?requestid 接口 → DEMO -------- */
+  /* -------- 取数：数据岛 → 地址栏演示参数 → 数据未就绪（不再回退示例单据） -------- */
   function readIsland() {
     var el = document.getElementById('doc-data');
     var txt = el ? (el.textContent || '').trim() : '';
@@ -533,6 +531,16 @@
     });
   }
 
+  /* -------- 数据未就绪：不渲染任何示例单据，避免门卫据假数据放行 -------- */
+  function renderNoData(msg) {
+    document.getElementById('app').innerHTML =
+      '<div class="hero"><div class="kick"><i></i>出门证 · 扫码核验</div>'
+      + '<div class="title-row"><div class="title mono">—</div></div></div>'
+      + '<div class="state warn"><div class="ic">!</div><div>' + esc(msg) + '</div></div>'
+      + '<div class="foot"><span class="note">本页为电子核验页，数据未同步时请以纸质单据为准</span></div>';
+    document.title = '出门证 · 数据未同步';
+  }
+
   /* -------- 启动 -------- */
   var island = readIsland();
   if (island) {
@@ -541,15 +549,8 @@
     var d = JSON.parse(JSON.stringify(DEMO));
     d._demo = true;
     render(d);                                     // 纯前端演示，不打后端
-  } else if (QS.requestid) {
-    fetch(API + '/api/form?requestid=' + encodeURIComponent(QS.requestid), { credentials: 'omit' })
-      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-      .then(function (j) { render(j && j.doc ? j.doc : j); })
-      .catch(function () { var e = JSON.parse(JSON.stringify(DEMO)); e._demo = true; render(e); });
   } else {
-    var e2 = JSON.parse(JSON.stringify(DEMO));
-    e2._demo = true;
-    render(e2);
+    renderNoData('数据未同步，无法核验。请返回流程页面重新扫码，或联系开具部门确认单据状态。');
   }
 })();
 </script>

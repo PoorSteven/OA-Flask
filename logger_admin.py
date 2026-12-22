@@ -43,6 +43,23 @@ def recent_health() -> dict | None:
         return None
 
 
+AUDIT_MAX_BYTES = 5 * 1024 * 1024
+AUDIT_KEEP_LINES = 2000
+
+def trim_jsonl_if_needed(path: str, max_bytes: int = AUDIT_MAX_BYTES, keep_lines: int = AUDIT_KEEP_LINES) -> None:
+    """审计类 jsonl 超过 max_bytes 就保留末尾 keep_lines 行重写（pid 临时名 + 原子替换）。失败只记日志。"""
+    try:
+        if os.path.getsize(path) <= max_bytes:
+            return
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(lines[-keep_lines:])
+        os.replace(tmp, path)
+    except OSError:
+        logger.warning("裁剪审计日志失败: %s", path, exc_info=True)
+
 def rotate_log_if_needed():
     """访问日志超过 MAX_LOG_BYTES 就改名归档，只保留最近 LOG_KEEP_COUNT 个。
 
@@ -158,38 +175,50 @@ def _iter_file_since(path: str, since_ts: float) -> list:
 
 
 def read_recent_logs(limit: int = 200, req_filter: str = "", path_filter: str = "", action_filter: str = "",
-                     offset: int = 0) -> list:
+                     offset: int = 0, include_archives: bool = True) -> list:
     """从最新的往回想读日志，返回按时间倒序（新的在前）的 [offset, offset+limit) 条。
 
-    用 deque 限制内存：日志文件可能几十 MB，全读进内存没必要。
-    单行 JSON 解析失败只跳过该行——写到一半断电会产生半行，不该让整个后台打不开。
+    用 deque 限制内存：日志文件可能几十 MB，全读进内存没必要；只留 need 条。
+    include_archives=True 时按「当前文件 → 更旧归档」顺序逐个读，凑够 need 条就停，
+    翻页越过轮转边界不会突然空白。单行 JSON 解析失败只跳过该行——写到一半断电
+    会产生半行，不该让整个后台打不开。
     """
-    if not os.path.isfile(ACCESS_LOG_FILE):
+    files = _log_files(include_archives)
+    if not files:
         return []
     limit = max(1, int(limit))
     offset = max(0, int(offset))
-    need = limit + offset
-    buf = deque(maxlen=max(need, limit * 4, 1000))
-    try:
-        with open(ACCESS_LOG_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                    if req_filter and req_filter not in str(item.get("requestid") or ""):
+    remaining = limit + offset
+    chunks = []  # 按文件从新到旧，每块是该文件末尾的若干条（旧→新）
+    for path in reversed(files):  # 文件名升序=旧→新，反转后从最新读起
+        if remaining <= 0:
+            break
+        buf = deque(maxlen=remaining)  # maxlen 保证留下的是文件末尾，不是开头
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
                         continue
-                    if path_filter and path_filter not in str(item.get("path") or ""):
+                    try:
+                        item = json.loads(line)
+                        if req_filter and req_filter not in str(item.get("requestid") or ""):
+                            continue
+                        if path_filter and path_filter not in str(item.get("path") or ""):
+                            continue
+                        if action_filter and action_filter != str(item.get("action") or ""):
+                            continue
+                        buf.append(item)
+                    except Exception:
                         continue
-                    if action_filter and action_filter != str(item.get("action") or ""):
-                        continue
-                    buf.append(item)
-                except Exception:
-                    continue
-    except Exception:
-        logger.exception("读取访问日志失败")
-    rows = list(buf)
+        except Exception:
+            logger.exception("读取访问日志失败: %s", path)
+        if buf:
+            chunks.append(list(buf))
+            remaining -= len(buf)
+    rows = []
+    for chunk in reversed(chunks):  # 先拼更旧的文件块，拼完即 旧→新
+        rows.extend(chunk)
     rows.reverse()  # 最新的在前
     return rows[offset:offset + limit]
 

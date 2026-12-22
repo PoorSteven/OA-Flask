@@ -463,18 +463,24 @@ def _save_state(state: dict) -> None:
 
 
 def _append_alert(entry: dict) -> None:
-    """追加一行到 alerts.jsonl，超 MAX_ALERT_LINES 滚动保留末尾。失败只记日志。"""
+    """追加一行到 alerts.jsonl，超 MAX_ALERT_LINES 滚动保留末尾。失败只记日志。
+
+    先按字节数换行判断，没超就不 readlines + 重写——告警追加是热路径，
+    每来一条告警就整文件重写一次没必要。
+    """
     try:
         os.makedirs(os.path.dirname(ALERTS_FILE), exist_ok=True)
         with open(ALERTS_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with open(ALERTS_FILE, "rb") as f:
+            if f.read().count(b"\n") <= MAX_ALERT_LINES:
+                return
         with open(ALERTS_FILE, "r", encoding="utf-8") as f:
             lines = f.readlines()
-        if len(lines) > MAX_ALERT_LINES:
-            tmp = f"{ALERTS_FILE}.{os.getpid()}.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.writelines(lines[-MAX_ALERT_LINES:])
-            os.replace(tmp, ALERTS_FILE)
+        tmp = f"{ALERTS_FILE}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(lines[-MAX_ALERT_LINES:])
+        os.replace(tmp, ALERTS_FILE)
     except Exception:
         logger.exception("写 alerts.jsonl 失败")
 
@@ -705,14 +711,14 @@ def clear_mute(operator: str = "") -> tuple:
 # ------------------------------------------------------------------ 后台读/操作
 def read_alerts(limit: int = 50, service: str = "", event: str = "") -> list:
     """读 alerts.jsonl 末尾 limit 条（倒序），可按服务/事件筛选；坏行跳过。"""
+    out = []
     try:
-        with open(ALERTS_FILE, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+        with open(ALERTS_FILE, "rb") as f:
+            lines = f.readlines()[-_alert_read_lines(limit, service, event):]
     except OSError:
         return []
-    out = []
-    for line in reversed(lines):
-        line = line.strip()
+    for raw in reversed(lines):
+        line = raw.decode("utf-8", "replace").strip()
         if not line:
             continue
         try:
@@ -729,6 +735,12 @@ def read_alerts(limit: int = 50, service: str = "", event: str = "") -> list:
         if len(out) >= max(1, int(limit)):
             break
     return out
+
+
+def _alert_read_lines(limit: int, service: str, event: str) -> int:
+    """尾部读多少行才够筛出 limit 条：无筛选就 limit，有筛选放宽 20 倍留余量。"""
+    n = max(1, int(limit))
+    return n if not (service or event) else min(MAX_ALERT_LINES, n * 20)
 
 
 def ack_alert(service: str, operator: str = "", event: str = "") -> tuple:

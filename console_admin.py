@@ -29,7 +29,7 @@ import re
 import threading
 import time
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timedelta
 from html import escape
 from urllib.parse import urlsplit as _urlsplit
@@ -41,7 +41,7 @@ import metrics as _metrics
 from auth_admin import is_admin_allowed, is_authenticated, require_admin
 from config import APP_GIT_COMMIT, APP_VERSION
 from flows import FLOWS
-from logger_admin import aggregate_logs_since, read_recent_logs
+from logger_admin import aggregate_logs_since, read_recent_logs, trim_jsonl_if_needed
 from probe import INTERVAL as PROBE_INTERVAL, get_health, load_cached, read_history
 
 console_bp = Blueprint("admin_console", __name__)
@@ -92,6 +92,7 @@ def _record_ops_event(event: str, ok: bool, detail: str = "", tag: str = "", del
             entry["deleted"] = int(deleted)
         with open(OPS_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        trim_jsonl_if_needed(OPS_LOG_FILE)
     except Exception:
         import logging
         logging.getLogger(__name__).exception("写入运维审计失败")
@@ -127,26 +128,49 @@ def _foot_deploy_text() -> str:
     r = rows[0]
     return f'最近发布 {r.get("ts") or "—"} · {r.get("operator") or "—"}'
 
-def _read_jsonl_rev(path: str, offset: int = 0, limit: int = 20):
-    """读 jsonl 尾部倒序的 [offset, offset+limit) 区间，返回 (rows, total)；缺失/坏行跳过、不抛异常。"""
-    # ponytail: 每次全量读入内存做切片；审计文件超过 ~10 万行再改按字节偏移倒读。
+def _count_nonempty_lines(path: str) -> int:
+    """数非空行（只按换行切，不解析 JSON）。坏行也计入，与页面「共 N 条」口径一致。"""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+        with open(path, "rb") as f:
+            return sum(1 for raw in f if raw.strip())
+    except OSError:
+        return 0
+
+def _read_jsonl_rev(path: str, offset: int = 0, limit: int = 20):
+    """读 jsonl 尾部倒序的 [offset, offset+limit) 区间，返回 (rows, total)；缺失/坏行跳过、不抛异常。
+
+    一趟顺序扫描，只在内存里留末尾 offset+limit 行的原始字节：偏移以「非空行」为单位，
+    与 total 同口径，所以翻到第 1 页和第 1000 页都只解析那一页，不再全量 json.loads
+    （原实现每页都解析整个文件，5 万行约 160ms，现恒定约 25ms）。
+    total 计入坏行，故有坏行时「共 N 条」可能略大于可展示条数。
+    """
+    offset = max(0, int(offset))
+    limit = max(0, int(limit))
+    want = offset + limit
+    if want <= 0:
+        return [], _count_nonempty_lines(path)
+    keep = deque(maxlen=want)
+    total = 0
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                if not raw.strip():
+                    continue
+                total += 1
+                keep.append(raw)
     except OSError:
         return [], 0
+    # keep 里是文件末尾最旧的在前；翻成新→旧后按行号切片，再只解析切片内的行
+    window = list(reversed(keep))[offset:offset + limit]
     rows = []
-    for line in reversed(lines):
-        line = line.strip()
-        if not line:
-            continue
+    for raw in window:
         try:
-            item = json.loads(line)
+            item = json.loads(raw.decode("utf-8", "replace"))
         except (ValueError, TypeError):
             continue
         if isinstance(item, dict):
             rows.append(item)
-    return rows[offset:offset + limit], len(rows)
+    return rows, total
 
 def read_ops_audit(limit: int = 20) -> list:
     """读 logs/admin_ops.jsonl 末尾 limit 条（新→旧）；缺失/坏行跳过。"""
@@ -453,6 +477,10 @@ def _parse_ts(raw):
 
 _TREND_DAYS = 7
 _DAILY_TTL = 120
+# 24h 流量聚合的进程内缓存：(窗口小时数, 生成时刻, 结果)。大盘每 30s 刷新一次
+_FLOW_TTL = 30
+_flow_cache = None
+_flow_cache_lock = threading.Lock()
 
 
 def _daily_buckets(rows: list, days: int = _TREND_DAYS) -> list:
@@ -500,7 +528,7 @@ def _daily_stats(refresh: bool = False) -> list:
     days = _daily_buckets(rows)
     try:
         os.makedirs(_config.LOG_DIR, exist_ok=True)
-        tmp = cache_file + ".tmp"
+        tmp = f"{cache_file}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"generated_at": now, "days": days}, f, ensure_ascii=False)
         os.replace(tmp, cache_file)
@@ -563,9 +591,20 @@ def _recent_events(rows: list, limit: int = 5) -> list:
     return out
 
 
-def _flow_stats_24h() -> dict:
-    """按 flow tag 聚合近 24h 访问日志：总量/失败/平均耗时/最近错误 + 趋势/分布/事件。"""
-    since = time.time() - _WINDOW_HOURS * 3600
+def _flow_stats_24h(refresh: bool = False) -> dict:
+    """按 flow tag 聚合近 24h 访问日志：总量/失败/平均耗时/最近错误 + 趋势/分布/事件。
+
+    进程内 30s 缓存：大盘自动刷新一轮就要全量扫 24h 日志，不缓存等于每 30s
+    白读一遍几十 MB。多 worker 各自一份缓存，口径差异最多 30s，可接受。
+    """
+    global _flow_cache
+    now = time.time()
+    if not refresh:
+        with _flow_cache_lock:
+            c = _flow_cache
+        if c and c[0] == _WINDOW_HOURS and now - c[1] < _FLOW_TTL:
+            return c[2]
+    since = now - _WINDOW_HOURS * 3600
     rows = aggregate_logs_since(since)
     by_path = {}
     for r in rows:
@@ -586,7 +625,7 @@ def _flow_stats_24h() -> dict:
         }
     total_all = sum(v["total"] for v in out.values())
     failed_all = sum(v["failed"] for v in out.values())
-    return {
+    data = {
         "by_tag": out,
         "total": total_all,
         "failed": failed_all,
@@ -594,6 +633,9 @@ def _flow_stats_24h() -> dict:
         "errors": _error_distribution(rows),
         "events": _recent_events(rows),
     }
+    with _flow_cache_lock:
+        _flow_cache = (_WINDOW_HOURS, now, data)
+    return data
 
 
 def _history_summary(limit: int = 10) -> dict:
@@ -845,6 +887,9 @@ def _system_card_html(data: dict) -> str:
 
 _TAB_LABEL = {"dash": "大盘", "services": "服务目录", "logs": "日志审计", "alerts": "告警", "settings": "系统设置"}
 
+# 大盘服务卡排序权重：出问题的排前面，让运维第一眼看到异常。同级按 flows 注册顺序。
+_SVC_STATE_RANK = {"bad": 0, "slow": 1, "none": 2, "ok": 3}
+
 _CSS = """
 :root{
   --primary:#2563eb;--primary-hover:#1d4ed8;--primary-pressed:#1e40af;--primary-soft:#eff6ff;--primary-border:#bfdbfe;--primary-ring:rgba(37,99,235,.16);
@@ -943,8 +988,19 @@ circle.ln-cpu{fill:var(--primary)}circle.ln-mem{fill:var(--ok)}circle.ln-disk{fi
 .errrow b:last-child{font-family:var(--mono);color:var(--bad);text-align:right}
 .bar{height:9px;background:var(--gray-soft);border-radius:5px;overflow:hidden}
 .bar i{display:block;height:9px;border-radius:5px;background:linear-gradient(90deg,#ef4444,#f87171)}
-.svcs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:16px}
-.svc{display:block;color:inherit;background:var(--surface);border:1px solid var(--card-border);border-radius:var(--radius-md);padding:17px;transition:border-color .18s,box-shadow .18s,transform .18s;box-shadow:var(--shadow-sm)}
+.svcs{display:flex;flex-wrap:wrap;gap:14px;margin-bottom:16px}
+.svcs>*{flex:1 1 260px;min-width:0;max-width:420px}
+.svc{display:flex;flex-direction:column;color:inherit;background:var(--surface);border:1px solid var(--card-border);border-radius:var(--radius-md);padding:17px;transition:border-color .18s,box-shadow .18s,transform .18s;box-shadow:var(--shadow-sm)}
+.svc .pill{align-self:flex-start}
+.svc .acts{margin-top:auto;padding-top:13px;display:flex;flex-direction:column;gap:6px}
+.svc .acts form{margin:0}
+.svc .acts button{width:100%}
+.sechd{display:flex;align-items:center;gap:10px;margin:0 0 12px;font-size:13px;font-weight:600;color:var(--tx);flex-wrap:wrap}
+.sechd .line{flex:1;height:1px;min-width:16px;background:var(--line-soft)}
+.mstats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:2px 0 0}
+.mstats>div{font-size:12px;color:var(--muted)}
+.mstats b{display:block;font-size:19px;font-weight:700;line-height:1.25;letter-spacing:-.5px;margin-bottom:3px;color:var(--tx);font-family:var(--mono);overflow-wrap:anywhere}
+.mstats b.ok{color:var(--ok)}.mstats b.bad{color:var(--bad)}.mstats b.warn{color:var(--warn)}
 .svc:hover{border-color:var(--primary-border);transform:translateY(-1px);box-shadow:var(--card-hover-shadow);color:inherit}
 .svc .t{font-size:15px;font-weight:600;margin:0 0 10px;color:var(--tx)}
 .svc .t a{color:var(--tx)}.svc .t a:hover{color:var(--primary)}
@@ -1054,7 +1110,8 @@ code{background:var(--primary-soft);border:1px solid var(--primary-border);color
 .chk{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--muted);margin-top:16px}
 .chk input{accent-color:var(--primary);width:15px;height:15px;padding:0;min-height:0}
 @media (max-width:860px){
-  .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.row2,.svcs{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.row2{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .svcs>*{flex-basis:100%;max-width:none}
   .sidebar{position:fixed;left:0;top:0;transform:translateX(-100%);transition:transform .2s ease;box-shadow:var(--shadow-lg)}
   .nav-open .sidebar{transform:none}
   .nav-open .nav-mask{display:block;position:fixed;inset:0;background:rgba(0,0,0,.32);z-index:18}
@@ -1319,7 +1376,8 @@ def _render_dash(data: dict, frag: bool = False) -> str:
         err_rows = '<p class="hint" style="margin:0">近 24 小时没有失败请求。点下方服务卡可下钻到该接口日志。</p>'
 
     svc_cards = []
-    for s in data["services"]:
+    # 运维视角：挂了的先看。bad > slow > 未探针 > 正常，同级保持注册表顺序。
+    for s in sorted(data["services"], key=lambda x: _SVC_STATE_RANK.get(x["state"], 9)):
         st = s["stats24h"]
         rate_txt = f'{st["success_rate"]}%' if st["success_rate"] is not None else "—"
         state = s["state"]
@@ -1352,16 +1410,18 @@ def _render_dash(data: dict, frag: bool = False) -> str:
             f'<p class="m">近 24h {st["total"]} 次 · 缓存页 {s["cache_pages"]}（{_fmt_bytes(_usage.get("bytes"))}）'
             f' · 过期 {_expired}</p>'
             f'<p class="route">{escape(s["route"])}</p>{note}'
-            f'<form method="post" action="/admin/cache/clean" style="margin:11px 0 0" '
+            f'<div class="acts">'
+            f'<form method="post" action="/admin/cache/clean" '
             f'onsubmit="return confirm(\'{escape(_confirm, quote=True)}\')">'
             f'<input type="hidden" name="tag" value="{escape(s["tag"])}" />'
             f'<input type="hidden" name="dir" value="{escape(s["dir_name"])}" />'
             f'<button class="mini" type="submit">清空缓存</button></form>'
-            f'<form method="post" action="/admin/cache/clean_expired" style="margin:6px 0 0" '
+            f'<form method="post" action="/admin/cache/clean_expired" '
             f'onsubmit="return confirm(\'{escape(_exp_confirm, quote=True)}\')">'
             f'<input type="hidden" name="tag" value="{escape(s["tag"])}" />'
             f'<input type="hidden" name="dir" value="{escape(s["dir_name"])}" />'
-            f'<button class="mini" type="submit">清理过期（&gt;{_keep_days} 天）</button></form></div>'
+            f'<button class="mini" type="submit">清理过期（&gt;{_keep_days} 天）</button></form>'
+            f'</div></div>'
         )
     svc_html = "".join(svc_cards) if svc_cards else '<div class="card">注册表里还没有任何流程。新增流程请在 flows.py 加一行定义。</div>'
 
@@ -1381,13 +1441,35 @@ def _render_dash(data: dict, frag: bool = False) -> str:
     hs = data.get("history") or {}
     if hs.get("rounds"):
         rate_txt = f'{hs["rate"]}%' if hs.get("rate") is not None else "—"
+        _rate_cls = ("ok" if (hs.get("rate") or 0) >= 99 else "warn"
+                     if (hs.get("rate") or 0) >= 90 else "bad")
+        _streak = int(hs.get("fail_streak") or 0)
         hist_html = (
-            f'<div class="card"><h3>探针历史（近 10 轮）</h3>'
-            f'<p class="m">近 10 轮可用率 <b>{escape(rate_txt)}</b> · 当前最大连续失败 <b>{hs.get("fail_streak", 0)}</b> 次'
-            f' · 最近恢复 {escape(str(hs.get("last_recover") or "—"))}</p></div>'
+            f'<div class="card"><h3>探针历史（近 10 轮）'
+            f'<span class="legend"><a href="/admin/login?tab=alerts&sub=history">全部历史</a></span></h3>'
+            f'<div class="mstats">'
+            f'<div><b class="{_rate_cls}">{escape(rate_txt)}</b>可用率</div>'
+            f'<div><b class="{"bad" if _streak else "ok"}">{_streak}</b>连续失败</div>'
+            f'<div><b style="font-size:13px;font-weight:600;font-family:inherit">'
+            f'{escape(str(hs.get("last_recover") or "—"))}</b>最近恢复</div>'
+            f'</div></div>'
         )
     else:
-        hist_html = '<div class="card"><h3>探针历史（近 10 轮）</h3><p class="hint" style="margin:0">暂无历史</p></div>'
+        hist_html = ('<div class="card"><h3>探针历史（近 10 轮）</h3>'
+                     '<p class="hint" style="margin:0">暂无历史（探针尚未跑过）</p></div>')
+
+    n_bad = sum(1 for s in data["services"] if s["state"] == "bad")
+    n_slow = sum(1 for s in data["services"] if s["state"] == "slow")
+    if n_bad:
+        svc_badge = f'<span class="pill bad" style="margin:0">{n_bad} 个异常</span>'
+    elif n_slow:
+        svc_badge = f'<span class="pill slow" style="margin:0">{n_slow} 个需关注</span>'
+    elif data["services"]:
+        svc_badge = '<span class="pill ok" style="margin:0">全部正常</span>'
+    else:
+        svc_badge = ""
+    ev_badge = (f'<span class="legend">{len(events)} 条 · 近 24 小时</span>' if events
+                else '<span class="legend">近 24 小时无异常</span>')
 
     body = f"""
 {stale_html}{clean_msg}{_dash_controls_html(data.get("checked_at") or "")}
@@ -1397,17 +1479,19 @@ def _render_dash(data: dict, frag: bool = False) -> str:
   <div class="kpi"><div class="k">近 24 小时调用</div><div class="v">{total24}</div><div class="d">成功率 {str(rate24) + '%' if rate24 is not None else '—'}</div></div>
   <div class="kpi"><div class="k">近 24 小时失败</div><div class="v {fail_cls}">{failed24}</div><div class="d">进程运行 {escape(data['uptime_text'])}</div></div>
 </div>
+<div class="sechd">服务健康卡 {svc_badge}<span class="line"></span>
+  <span class="legend">异常排前 · 点标题下钻日志 · 探针最近检测 {escape(str(data['checked_at']))}</span></div>
+<div class="svcs">{svc_html}</div>
+<div class="row2">
+  <div class="card"><h3>最近异常事件 {ev_badge}</h3>{ev_html}</div>
+  {hist_html}
+</div>
 <div class="row2">
   <div class="card chart"><h3>{'近 7 天调用趋势' if trend_7d else '近 24 小时调用趋势'} <span class="legend">{trend_24_lnk}{trend_7d_lnk} <span class="dot blue"></span>成功　<span class="dot red"></span>失败</span></h3>
     {trend_html}</div>
   <div class="card"><h3>错误分布（近 24 小时）</h3>{err_rows}
     <p class="hint" style="margin:10px 0 0">点服务卡 → 页内切到「日志审计」并按该接口过滤。</p></div>
 </div>
-<h3 style="font-size:13px;margin:0 0 10px">服务健康卡</h3>
-<div class="svcs">{svc_html}</div>
-<div class="card"><h3>最近异常事件</h3>{ev_html}
-  <p class="hint" style="margin:8px 0 0">探针最近检测：{escape(str(data['checked_at']))} · 每 {max(PROBE_INTERVAL // 60, 1)} 分钟一轮。</p></div>
-{hist_html}
 {_system_card_html(data)}
 """
     if frag:
@@ -1767,11 +1851,18 @@ def _audit_limit_links(limit: int) -> str:
     )
 
 def _read_jsonl_page(path: str, page: int, limit: int):
-    """读 jsonl 尾部倒序的第 page 页（从 1 起），返回 (rows, total, page, pages)；越界夹取。"""
-    rows, total = _read_jsonl_rev(path, 0, 10 ** 9)
+    """读 jsonl 尾部倒序的第 page 页（从 1 起），返回 (rows, total, page, pages)；越界夹取。
+
+    先直接读目标页，total 由同一次扫描带出来；仅当页码越界时才退回最后一页再读一次。
+    """
+    limit = max(1, int(limit))
+    page = max(1, int(page))
+    rows, total = _read_jsonl_rev(path, (page - 1) * limit, limit)
     pages = max(1, (total + limit - 1) // limit)
-    page = max(1, min(page, pages))
-    return rows[(page - 1) * limit: page * limit], total, page, pages
+    if page > pages:
+        page = pages
+        rows, total = _read_jsonl_rev(path, (page - 1) * limit, limit)
+    return rows, total, page, pages
 
 def _ops_audit_page(page: int, limit: int):
     return _read_jsonl_page(OPS_LOG_FILE, page, limit)

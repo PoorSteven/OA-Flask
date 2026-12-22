@@ -29,6 +29,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 EXPOSE 5000
 
-# gunicorn 多 worker（与 gunicorn_conf.py 同参：4 workers / 2 threads 量级，内网单机够用）
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "4", "--threads", "2", \
-     "--timeout", "120", "--access-logfile", "-", "--error-logfile", "-", "app:app"]
+# gunicorn 参数统一从 deploy_common.py 展开（与 gunicorn_conf.py、start.sh 同一份口径），
+# 改进程数只改那一处。exec 形式保留 PID 1 信号转发。
+CMD ["sh", "-c", "exec gunicorn $(python -m deploy_common) --access-logfile - --error-logfile - app:app"]

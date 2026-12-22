@@ -41,6 +41,7 @@ from flask import Blueprint, current_app, redirect, request, session, url_for
 
 import config as _config
 from config import BASE_DIR, LOG_DIR
+from logger_admin import trim_jsonl_if_needed
 from services.common import safe_compare
 
 logger = logging.getLogger(__name__)
@@ -53,9 +54,28 @@ AUTH_LOG_FILE = os.path.join(LOG_DIR, "admin_auth.jsonl")
 _runtime_token_lock = threading.Lock()
 _runtime_token = [(_config.API_AUTH_TOKEN or "").strip()]
 
-# 登录失败限流（滑动窗口）：ip -> [失败时间戳列表]（按时间清理，阈值内才判锁定）
+# 登录失败限流（滑动窗口 + 锁定期）：ip -> [失败时间戳列表]；ip -> 锁定截止时间戳
+# 两个字典都按 IP 上限裁剪，防止伪造源 IP 刷出无界字典把内存吃光
 _login_lock = threading.Lock()
 _login_state = {}
+_login_lock_until = {}
+_LOGIN_MAX_TRACKED_IPS = 4096
+
+
+def _trim_login_tracked(now: float, window: int) -> None:
+    """调用方须持 _login_lock。先清过期 IP，仍超上限就按最近一次失败时间淘汰最旧的。"""
+    for ip in list(_login_state):
+        ts = _login_state.get(ip) or []
+        if not ts or now - ts[-1] >= window:
+            _login_state.pop(ip, None)
+            _login_lock_until.pop(ip, None)
+    excess = len(_login_state) - _LOGIN_MAX_TRACKED_IPS
+    if excess <= 0:
+        return
+    oldest = sorted(_login_state.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[:excess]
+    for ip, _ts in oldest:
+        _login_state.pop(ip, None)
+        _login_lock_until.pop(ip, None)
 
 
 def current_token() -> str:
@@ -120,6 +140,7 @@ def record_auth_event(event: str, ok: bool, detail: str = ""):
         }
         with open(AUTH_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        trim_jsonl_if_needed(AUTH_LOG_FILE)
     except Exception:
         logger.exception("写入登录审计失败")
 
@@ -131,12 +152,24 @@ def _login_limits():
 
 
 def is_login_locked(ip: str) -> bool:
-    """该 IP 当前是否处于锁定中（滑动窗口内失败次数 >= 阈值即锁定）。"""
+    """该 IP 当前是否处于锁定中。
+
+    两道判据：①处在 LOGIN_LOCK_SECONDS 锁定期内 → 直接锁（窗口滑走也照锁，
+    否则攻击者只要卡着窗口边缘慢速爆破就能绕过）；②未锁定但滑动窗口内
+    失败次数 >= 阈值 → 锁并起一个新锁定期。
+    """
     max_fails, window, _lock_secs = _login_limits()
     if max_fails <= 0:
         return False
     now = time.time()
     with _login_lock:
+        until = _login_lock_until.get(ip, 0.0)
+        if until > now:
+            return True
+        if until:
+            # 锁定期已过：清掉旧锁与旧计数，重新开始计数
+            _login_lock_until.pop(ip, None)
+            _login_state.pop(ip, None)
         fails = [t for t in _login_state.get(ip, []) if now - t < window]
         if fails:
             _login_state[ip] = fails
@@ -146,7 +179,7 @@ def is_login_locked(ip: str) -> bool:
 
 
 def _register_login_fail(ip: str):
-    max_fails, window, _lock_secs = _login_limits()
+    max_fails, window, lock_secs = _login_limits()
     if max_fails <= 0:
         return
     now = time.time()
@@ -154,11 +187,15 @@ def _register_login_fail(ip: str):
         fails = [t for t in _login_state.get(ip, []) if now - t < window]
         fails.append(now)
         _login_state[ip] = fails
+        if len(fails) >= max_fails:
+            _login_lock_until[ip] = now + lock_secs
+        _trim_login_tracked(now, window)
 
 
 def _clear_login_fail(ip: str):
     with _login_lock:
         _login_state.pop(ip, None)
+        _login_lock_until.pop(ip, None)
 
 
 # ------------------------- 会话与守卫 -------------------------

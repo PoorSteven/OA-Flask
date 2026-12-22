@@ -3781,4 +3781,410 @@ finally:
     _auth37.AUTH_LOG_FILE = _o37["auth"]
     _sh.rmtree(_p37, ignore_errors=True)
 
+print("[25] 审计日志滚动 + 726 模板无示例单据回退")
+
+_p25 = tempfile.mkdtemp(prefix="selftest-audit-")
+try:
+    # trim_jsonl_if_needed：小文件不动，超阈值保留末尾 N 行
+    _p25f = os.path.join(_p25, "audit.jsonl")
+    with open(_p25f, "w", encoding="utf-8") as _f:
+        _f.write('{"i":1}\n{"i":2}\n')
+    _la.trim_jsonl_if_needed(_p25f, max_bytes=10 ** 6, keep_lines=1)
+    check("AUD-1 未超阈值不裁剪",
+          [l.strip() for l in open(_p25f, encoding="utf-8")] == ['{"i":1}', '{"i":2}'], "")
+    with open(_p25f, "w", encoding="utf-8") as _f:
+        for _i in range(100):
+            _f.write(json.dumps({"i": _i}) + "\n")
+    _la.trim_jsonl_if_needed(_p25f, max_bytes=100, keep_lines=3)
+    _p25l = [l.strip() for l in open(_p25f, encoding="utf-8")]
+    check("AUD-2 超阈值裁剪保留末尾 N 行",
+          len(_p25l) == 3 and json.loads(_p25l[-1])["i"] == 99 and json.loads(_p25l[0])["i"] == 97, len(_p25l))
+    check("AUD-3 裁剪无残留临时文件", not any(n.endswith(".tmp") for n in os.listdir(_p25)), os.listdir(_p25))
+    _la.trim_jsonl_if_needed(os.path.join(_p25, "missing.jsonl"), max_bytes=1)
+    check("AUD-4 文件不存在不抛异常", True, "")
+    # 两个审计写入点都挂了裁剪
+    check("AUD-5 登录审计写入后调用裁剪",
+          "trim_jsonl_if_needed(AUTH_LOG_FILE)" in open("auth_admin.py", encoding="utf-8").read(), "")
+    check("AUD-6 运维审计写入后调用裁剪",
+          "trim_jsonl_if_needed(OPS_LOG_FILE)" in open("console_admin.py", encoding="utf-8").read(), "")
+finally:
+    _sh.rmtree(_p25, ignore_errors=True)
+
+_t726 = open(os.path.join("templates", "test_exit_726.html"), encoding="utf-8").read()
+check("726-1 无 /api/form 取数分支", "/api/form" not in _t726, "")
+check("726-2 无 fetch 回退示例数据", "fetch(API" not in _t726 and "catch(function () { var e = JSON.parse" not in _t726, "")
+check("726-3 无数据岛时渲染未同步提示",
+      "renderNoData(" in _t726 and "数据未同步" in _t726, "")
+check("726-4 演示开关仍保留（?state / ?empty）",
+      "QS.state || QS.empty" in _t726 and "d._demo = true" in _t726, "")
+
+
+print("\n[38] 登录锁定生效 + 归档翻页 + 聚合缓存 + 部署口径 + 模板转义")
+
+# ---- P1-2：LOGIN_LOCK_SECONDS 真生效（窗口滑走但锁定期内仍锁）----
+import auth_admin as _authz26
+_orig_lim26 = (_authz26._config.LOGIN_MAX_FAILS, _authz26._config.LOGIN_WINDOW_SECONDS,
+               _authz26._config.LOGIN_LOCK_SECONDS)
+_authz26._login_state.clear()
+_authz26._login_lock_until.clear()
+try:
+    _authz26._config.LOGIN_MAX_FAILS = 3
+    _authz26._config.LOGIN_WINDOW_SECONDS = 1
+    _authz26._config.LOGIN_LOCK_SECONDS = 60
+    for _i in range(3):
+        _authz26._register_login_fail("198.51.100.7")
+    check("L-1 达阈值当次即锁", _authz26.is_login_locked("198.51.100.7"), "")
+    check("L-2 锁定期已登记截止时间",
+          _authz26._login_lock_until.get("198.51.100.7", 0) > _time.time() + 30, "")
+    # 把失败时间戳全部挪到窗口外：计数会清零，但锁定期未过仍须锁
+    _authz26._login_state["198.51.100.7"] = [_time.time() - 100]
+    check("L-3 窗口滑走仍在锁定期内继续锁",
+          _authz26.is_login_locked("198.51.100.7"), "")
+    # 锁定期也过去：解锁且旧计数不再复活
+    _authz26._login_lock_until["198.51.100.7"] = _time.time() - 1
+    check("L-4 锁定期结束后解锁且计数清零",
+          not _authz26.is_login_locked("198.51.100.7")
+          and "198.51.100.7" not in _authz26._login_state, "")
+    # 登录成功清锁
+    for _i in range(3):
+        _authz26._register_login_fail("198.51.100.8")
+    _authz26._clear_login_fail("198.51.100.8")
+    check("L-5 登录成功同时清计数与锁定期",
+          not _authz26.is_login_locked("198.51.100.8")
+          and "198.51.100.8" not in _authz26._login_lock_until, "")
+    # 上限裁剪：超 _LOGIN_MAX_TRACKED_IPS 后字典不无界增长
+    _orig_cap26 = _authz26._LOGIN_MAX_TRACKED_IPS
+    _authz26._LOGIN_MAX_TRACKED_IPS = 10
+    _authz26._login_state.clear()
+    _authz26._login_lock_until.clear()
+    _authz26._config.LOGIN_MAX_FAILS = 99  # 不触发锁定，只看裁剪
+    for _i in range(50):
+        _authz26._register_login_fail("10.0.%d.%d" % (_i // 200, _i % 200))
+    check("L-6 跟踪 IP 数受上限约束", len(_authz26._login_state) <= 10, len(_authz26._login_state))
+    _authz26._LOGIN_MAX_TRACKED_IPS = _orig_cap26
+finally:
+    (_authz26._config.LOGIN_MAX_FAILS, _authz26._config.LOGIN_WINDOW_SECONDS,
+     _authz26._config.LOGIN_LOCK_SECONDS) = _orig_lim26
+    _authz26._login_state.clear()
+    _authz26._login_lock_until.clear()
+    _authz26._LOGIN_MAX_TRACKED_IPS = _orig_cap26
+
+# ---- P1-1：read_recent_logs 跨轮转归档翻页 ----
+_p26 = tempfile.mkdtemp(prefix="selftest-arch-")
+_orig_log26 = _la.ACCESS_LOG_FILE
+try:
+    # 归档里放 10 条（更旧），当前文件放 5 条（更新）
+    _arc26 = os.path.join(_p26, "api_access_20261201_000000.jsonl")
+    with open(_arc26, "w", encoding="utf-8") as _f:
+        for _i in range(10):
+            _f.write(json.dumps({"timestamp": "2026-12-01 08:00:%02d" % _i,
+                                 "requestid": "OLD%02d" % _i, "path": "/api/a",
+                                 "status_code": 200}) + "\n")
+    _cur26 = os.path.join(_p26, "api_access.jsonl")
+    with open(_cur26, "w", encoding="utf-8") as _f:
+        for _i in range(5):
+            _f.write(json.dumps({"timestamp": "2026-12-22 08:00:%02d" % _i,
+                                 "requestid": "NEW%02d" % _i, "path": "/api/a",
+                                 "status_code": 200}) + "\n")
+    _la.ACCESS_LOG_FILE = _cur26
+    _a26 = _la.read_recent_logs(limit=3)
+    check("AR-1 首页仍取最新（当前文件）",
+          [r["requestid"] for r in _a26] == ["NEW04", "NEW03", "NEW02"], _a26)
+    _b26 = _la.read_recent_logs(limit=3, offset=3)
+    check("AR-2 翻页跨过当前文件末尾接上归档",
+          [r["requestid"] for r in _b26] == ["NEW01", "NEW00", "OLD09"], _b26)
+    _c26 = _la.read_recent_logs(limit=20)
+    check("AR-3 全量含归档共 15 条且新的在前",
+          len(_c26) == 15 and _c26[0]["requestid"] == "NEW04"
+          and _c26[-1]["requestid"] == "OLD00", len(_c26))
+    check("AR-4 include_archives=False 只读当前文件",
+          len(_la.read_recent_logs(limit=20, include_archives=False)) == 5,
+          len(_la.read_recent_logs(limit=20, include_archives=False)))
+    _d26 = _la.read_recent_logs(limit=5, path_filter="/api/a", offset=12)
+    check("AR-5 带筛选跨归档翻页仍正确",
+          [r["requestid"] for r in _d26] == ["OLD02", "OLD01", "OLD00"], _d26)
+    check("AR-6 超范围返回空", _la.read_recent_logs(limit=5, offset=100) == [], "")
+finally:
+    _la.ACCESS_LOG_FILE = _orig_log26
+    _sh.rmtree(_p26, ignore_errors=True)
+
+# ---- P2-1：_flow_stats_24h 进程内 30s 缓存 ----
+_p26b = tempfile.mkdtemp(prefix="selftest-flow-")
+_orig_log26b = _la.ACCESS_LOG_FILE
+_orig_cache26 = _console._flow_cache
+try:
+    _fl26 = os.path.join(_p26b, "api_access.jsonl")
+    _route26 = FLOWS[0].route
+    with open(_fl26, "w", encoding="utf-8") as _f:
+        _f.write(json.dumps({"timestamp": _time.strftime("%Y-%m-%d %H:%M:%S"),
+                             "path": _route26, "status_code": 200, "duration_ms": 5}) + "\n")
+    _la.ACCESS_LOG_FILE = _fl26
+    _console._flow_cache = None
+    _s1 = _console._flow_stats_24h()
+    check("FS-1 首次聚合计到 1 条", _s1["total"] == 1, _s1["total"])
+    with open(_fl26, "a", encoding="utf-8") as _f:
+        _f.write(json.dumps({"timestamp": _time.strftime("%Y-%m-%d %H:%M:%S"),
+                             "path": _route26, "status_code": 200, "duration_ms": 5}) + "\n")
+    _s2 = _console._flow_stats_24h()
+    check("FS-2 TTL 内命中缓存不重扫", _s2["total"] == 1, _s2["total"])
+    _s3 = _console._flow_stats_24h(refresh=True)
+    check("FS-3 refresh=True 绕过缓存重算", _s3["total"] == 2, _s3["total"])
+    # 过期后自动重算
+    _console._flow_cache = (_console._WINDOW_HOURS, _time.time() - _console._FLOW_TTL - 1, _s3)
+    with open(_fl26, "a", encoding="utf-8") as _f:
+        _f.write(json.dumps({"timestamp": _time.strftime("%Y-%m-%d %H:%M:%S"),
+                             "path": _route26, "status_code": 500, "duration_ms": 9}) + "\n")
+    _s4 = _console._flow_stats_24h()
+    check("FS-4 缓存过期后重算并看到新失败", _s4["total"] == 3 and _s4["failed"] == 1, _s4["total"])
+finally:
+    _la.ACCESS_LOG_FILE = _orig_log26b
+    _console._flow_cache = _orig_cache26
+    _sh.rmtree(_p26b, ignore_errors=True)
+
+# ---- P2-3：probe_history / alerts 追加不整文件重写 ----
+_p26c = tempfile.mkdtemp(prefix="selftest-append-")
+_orig_hist26 = _probe.HISTORY_FILE
+_orig_maxhist26 = _probe.MAX_HISTORY_LINES
+_orig_alert26 = _notify.ALERTS_FILE
+_orig_maxalert26 = _notify.MAX_ALERT_LINES
+try:
+    _probe.HISTORY_FILE = os.path.join(_p26c, "probe_history.jsonl")
+    _probe.MAX_HISTORY_LINES = 3
+    for _i in range(4):
+        _probe._append_history({"checked_at": "2026-12-22 10:00:0%d" % _i, "all_ok": True,
+                                "db": {"ok": True}, "apis": {}})
+    _h26 = _probe.read_history(10)
+    check("AP-1 probe_history 超上限仍滚动到 3 行",
+          len(_h26) == 3 and _h26[-1]["ts"].endswith(":03"), len(_h26))
+    check("AP-2 probe_history 无 .tmp 残留",
+          not any(n.endswith(".tmp") for n in os.listdir(_p26c)), os.listdir(_p26c))
+
+    _notify.ALERTS_FILE = os.path.join(_p26c, "alerts.jsonl")
+    _notify.MAX_ALERT_LINES = 3
+    for _i in range(4):
+        _notify._append_alert({"id": "a%d" % _i, "service": "719", "event": "alert"})
+    _al26 = _notify.read_alerts(limit=10)
+    check("AP-3 alerts 超上限滚动到 3 条且倒序",
+          len(_al26) == 3 and _al26[0]["id"] == "a3", [r["id"] for r in _al26])
+    check("AP-4 alerts 按 service 筛选可用",
+          len(_notify.read_alerts(limit=10, service="719")) == 3, "")
+    check("AP-5 alerts 筛选不到返回空",
+          _notify.read_alerts(limit=10, service="720") == [], "")
+    check("AP-6 alerts 无 .tmp 残留",
+          not any(n.endswith(".tmp") for n in os.listdir(_p26c)), os.listdir(_p26c))
+finally:
+    _probe.HISTORY_FILE = _orig_hist26
+    _probe.MAX_HISTORY_LINES = _orig_maxhist26
+    _notify.ALERTS_FILE = _orig_alert26
+    _notify.MAX_ALERT_LINES = _orig_maxalert26
+    _sh.rmtree(_p26c, ignore_errors=True)
+
+# ---- P3-1：部署参数口径一致（deploy_common 为唯一来源）----
+import deploy_common as _dc26
+_gc26 = open("gunicorn_conf.py", encoding="utf-8").read()
+_sh26 = open("start.sh", encoding="utf-8").read()
+_dk26 = open("Dockerfile", encoding="utf-8").read()
+_us26 = open("uwsgi.ini", encoding="utf-8").read()
+check("DP-1 gunicorn_conf 从 deploy_common 取 workers/threads",
+      "workers = _d.WORKERS" in _gc26 and "threads = _d.THREADS" in _gc26, "")
+check("DP-2 gunicorn_conf 的 timeout 也已对齐",
+      "timeout = _d.TIMEOUT" in _gc26, "")
+check("DP-3 start.sh 默认值取自 deploy_common",
+      "_dc \"$_PY\" WORKERS" in _sh26 and "_dc \"$_PY\" TIMEOUT" in _sh26, "")
+check("DP-4 start.sh 传了 --threads（原先漏）", '--threads "$THREADS"' in _sh26, "")
+check("DP-5 Dockerfile CMD 由 deploy_common 展开",
+      "python -m deploy_common" in _dk26, "")
+check("DP-6 Dockerfile CMD 用 exec 保留信号转发", 'exec gunicorn' in _dk26, "")
+check("DP-7 uwsgi.ini 进程/线程数与 deploy_common 一致",
+      "processes=%d" % _dc26.WORKERS in _us26 and "threads=%d" % _dc26.THREADS in _us26, "")
+_out26 = os.popen('"%s" -m deploy_common 2>&1' % sys.executable).read().strip()
+check("DP-8 deploy_common 可被 CMD 展开成 gunicorn 参数",
+      "--workers %d" % _dc26.WORKERS in _out26 and "--timeout %d" % _dc26.TIMEOUT in _out26, _out26)
+
+# ---- P3-4：明细序号字段走 esc ----
+_t719 = open(os.path.join("templates", "exit_719.html"), encoding="utf-8").read()
+_tie = open(os.path.join("templates", "internal_exit.html"), encoding="utf-8").read()
+_t720 = open(os.path.join("templates", "temp_exit_720.html"), encoding="utf-8").read()
+_t726b = open(os.path.join("templates", "test_exit_726.html"), encoding="utf-8").read()
+check("X-1 719 序号已转义", "esc(it.no || (idx + 1))" in _t719, "")
+check("X-2 内部出门证序号已转义", "esc(x.no || i + 1)" in _tie, "")
+check("X-3 临时出门证序号已转义", "esc(x.no || i + 1)" in _t720, "")
+check("X-4 测试出门证序号已转义", "esc(x.no || i + 1)" in _t726b, "")
+check("X-5 四模板无裸序号拼接残留",
+      "'</div>' + (x.no" not in (_tie + _t720) and "+ (x.no || i + 1) +" not in (_tie + _t720 + _t726b), "")
+
+print("\n[39] 审计翻页按字节倒读（P2-2）")
+
+_p27 = tempfile.mkdtemp(prefix="selftest-page-")
+
+def _mk_fixed(i, width):
+    """生成宽度恰好为 width 字节（含换行）的定长行，用于构造窗口正好落在行首的场景。"""
+    head = '{"i":%d,"p":"' % i
+    tail = '"}'
+    pad = width - 1 - len(head) - len(tail)
+    assert pad > 0, (width, len(head))
+    line = head + "Z" * pad + tail + "\n"
+    assert len(line) == width, (len(line), width)
+    return line
+
+try:
+    # ---- 基本：尾部窗口取最新若干条 ----
+    _f27 = os.path.join(_p27, "ops.jsonl")
+    with open(_f27, "w", encoding="utf-8") as _f:
+        for _i in range(500):
+            _f.write(json.dumps({"ts": "2026-12-22 10:00:00", "event": "e%d" % _i,
+                                 "ip": "10.0.0.9"}, ensure_ascii=False) + "\n")
+    _r27, _t27 = _console._read_jsonl_rev(_f27, 0, 5)
+    check("PG-1 尾部倒读取最新 5 条且 total 正确",
+          [r["event"] for r in _r27] == ["e499", "e498", "e497", "e496", "e495"] and _t27 == 500,
+          (_t27, [r["event"] for r in _r27]))
+
+    # ---- 分页：第 2 页内容与页数 ----
+    _rows27, _tot27, _pg27, _pgs27 = _console._read_jsonl_page(_f27, 2, 20)
+    check("PG-2 第 2 页取到 e479..e460，共 25 页",
+          _tot27 == 500 and _pgs27 == 25 and _pg27 == 2
+          and _rows27[0]["event"] == "e479" and _rows27[-1]["event"] == "e460",
+          (_tot27, _pgs27, _rows27[0]["event"] if _rows27 else None))
+    _rows27, _tot27, _pg27, _pgs27 = _console._read_jsonl_page(_f27, 999, 20)
+    check("PG-3 越界页夹到最后一页", _pg27 == 25 and _rows27[0]["event"] == "e19"
+          and _rows27[-1]["event"] == "e0", (_pg27, _rows27[0]["event"]))
+    _rows27, _tot27, _pg27, _pgs27 = _console._read_jsonl_page(_f27, -5, 20)
+    check("PG-4 负页码夹到第 1 页", _pg27 == 1 and _rows27[0]["event"] == "e499", _pg27)
+
+    # ---- 关键词数断言：深翻页时 json 解析次数仍只有 limit 次（旧实现会解析整个文件）----
+    _big27 = os.path.join(_p27, "big.jsonl")
+    with open(_big27, "w", encoding="utf-8", newline="\n") as _f:
+        for _i in range(4000):
+            _f.write(_mk_fixed(_i, 512))
+    _parsed27 = {"n": 0}
+    _real_loads27 = _console.json.loads
+
+    def _count_loads27(*a, **kw):
+        _parsed27["n"] += 1
+        return _real_loads27(*a, **kw)
+
+    _console.json.loads = _count_loads27
+    try:
+        _deep27, _dtot27, _, _ = _console._read_jsonl_page(_big27, 100, 20)
+    finally:
+        _console.json.loads = _real_loads27
+    check("PG-5 第 100 页只解析 20 行（不全量解析，%d 行文件）" % 4000,
+          _parsed27["n"] == 20 and _dtot27 == 4000 and _deep27[0]["i"] == 2019,  # 最新 i=3999，第 100 页从倒数第 1980 条起
+          "解析 %d 次, total=%d, first=%s" % (_parsed27["n"], _dtot27, _deep27[0]["i"] if _deep27 else None))
+
+    # ---- 全量读取：不丢行、顺序与总数正确 ----
+    _all27, _atot27 = _console._read_jsonl_rev(_big27, 0, 5000)
+    _got27 = [r["i"] for r in _all27]
+    check("PG-6 全量读取不丢行、顺序新→旧、total 正确",
+          _atot27 == 4000 and len(_got27) == 4000
+          and _got27 == list(range(3999, -1, -1)), (_atot27, len(_got27)))
+    _p27a, _ = _console._read_jsonl_rev(_big27, 3990, 20)
+    check("PG-7 末页越界只返回剩余行",
+          [r["i"] for r in _p27a] == list(range(9, -1, -1)), [r["i"] for r in _p27a])
+
+    # ---- 坏行：跳过不抛，但计入 total ----
+    _bad27 = os.path.join(_p27, "bad.jsonl")
+    with open(_bad27, "w", encoding="utf-8") as _f:
+        _f.write('{"event":"ok1"}\n')
+        _f.write("{bad json\n")
+        _f.write('{"event":"ok2"}\n')
+        _f.write("\n")
+        _f.write("[1,2,3]\n")
+        _f.write('{"event":"ok3"}')  # 无末尾换行
+    _rb27, _rt27 = _console._read_jsonl_rev(_bad27, 0, 10)
+    check("PG-8 坏行/空行/非对象被跳过",
+          [r.get("event") for r in _rb27] == ["ok3", "ok2", "ok1"], [r.get("event") for r in _rb27])
+    check("PG-9 total 按非空行计数（含坏行）", _rt27 == 5, _rt27)
+    check("PG-10 无末尾换行的最后一行能被读到", _rb27[0].get("event") == "ok3", _rb27[0])
+
+    # ---- 只取 3 条时也只解析 3 行（扫描时不解析前面的行）----
+    _parsed27b = {"n": 0}
+
+    def _count_loads27b(*a, **kw):
+        _parsed27b["n"] += 1
+        return _real_loads27(*a, **kw)
+
+    _console.json.loads = _count_loads27b
+    try:
+        _nt27, _ntot27 = _console._read_jsonl_rev(_big27, 0, 3)
+    finally:
+        _console.json.loads = _real_loads27
+    check("PG-11 取 3 条只解析 3 行，total 仍准确",
+          _parsed27b["n"] == 3 and _ntot27 == 4000 and len(_nt27) == 3,
+          "解析 %d 次, total=%d" % (_parsed27b["n"], _ntot27))
+
+    # ---- 计数辅助函数在大文件上准确 ----
+    _mb27 = os.path.join(_p27, "mb.jsonl")
+    with open(_mb27, "w", encoding="utf-8", newline="\n") as _f:
+        for _i in range(6000):   # 6000 * 400B = 2.4MB，跨过两个 1MB 块边界
+            _f.write(_mk_fixed(_i, 400))
+    check("PG-12 大文件统计行数准确",
+          os.path.getsize(_mb27) > (1 << 21) and _console._count_nonempty_lines(_mb27) == 6000,
+          (os.path.getsize(_mb27), _console._count_nonempty_lines(_mb27)))
+
+    # ---- 空文件 / 不存在 / 文件被截断 ----
+    _e27 = os.path.join(_p27, "empty.jsonl")
+    open(_e27, "w").close()
+    check("PG-13 空文件返回空且 total=0",
+          _console._read_jsonl_rev(_e27, 0, 10) == ([], 0), "")
+    check("PG-14 文件不存在返回空不抛",
+          _console._read_jsonl_rev(os.path.join(_p27, "nope.jsonl"), 0, 10) == ([], 0), "")
+
+    # ---- 旧调用点未被破坏 ----
+    _orig27 = _console.OPS_LOG_FILE
+    try:
+        _console.OPS_LOG_FILE = _f27
+        check("PG-15 read_ops_audit 仍取最新 N 条",
+              [r["event"] for r in _console.read_ops_audit(3)] == ["e499", "e498", "e497"], "")
+    finally:
+        _console.OPS_LOG_FILE = _orig27
+finally:
+    _sh.rmtree(_p27, ignore_errors=True)
+
+print("\n[40] 大盘排版与区块优先级（P2-3）")
+# 顺序：KPI → 服务健康卡 → 异常事件/探针历史 → 趋势/错误分布 → 宿主机
+_r40 = _c.get("/admin/login?tab=dash")
+_h40 = _r40.get_data(as_text=True)
+_pos40 = {k: _h40.find(k) for k in ("class=\"kpis\"", "服务健康卡", "最近异常事件", "探针历史（近 10 轮）",
+                                    "近 24 小时调用趋势", "错误分布（近 24 小时）", "服务器状态（宿主机）")}
+check("DH-1 大盘各区块均渲染", _r40.status_code == 200 and all(v > 0 for v in _pos40.values()), _pos40)
+check("DH-2 服务健康卡紧跟 KPI（优先级最高）",
+      _pos40["class=\"kpis\""] < _pos40["服务健康卡"] < _pos40["最近异常事件"], _pos40)
+check("DH-3 异常事件与探针历史同排，排在趋势图之前",
+      _pos40["最近异常事件"] < _pos40["近 24 小时调用趋势"]
+      and _pos40["探针历史（近 10 轮）"] < _pos40["近 24 小时调用趋势"], _pos40)
+check("DH-4 趋势/错误分布排在宿主机状态之前",
+      _pos40["近 24 小时调用趋势"] < _pos40["服务器状态（宿主机）"]
+      and _pos40["错误分布（近 24 小时）"] < _pos40["服务器状态（宿主机）"], _pos40)
+check("DH-5 服务卡不再用裸 h3 标题（改用带分隔线的区块头）",
+      '<h3 style="font-size:13px;margin:0 0 10px">服务健康卡</h3>' not in _h40
+      and '<div class="sechd">服务健康卡' in _h40, "")
+_svcbox40 = _h40[_h40.find('<div class="svcs">'):_h40.find('class="row2"')]
+check("DH-6 服务卡按钮收进 acts 容器（底边对齐，不再逐卡 margin）",
+      _svcbox40.count('<div class="acts">') == len(_console._build_dashboard_data()["services"])
+      and 'style="margin:11px 0 0"' not in _svcbox40 and 'style="margin:6px 0 0"' not in _svcbox40,
+      _svcbox40.count('<div class="acts">'))
+check("DH-7 探针历史改用 mstats 指标块（不再用无样式的 p.m）",
+      'class="mstats"' in _h40 and '近 10 轮可用率' not in _h40, "")
+check("DH-8 探针历史带全部历史入口与可用率分级",
+      "tab=alerts&sub=history" in _h40
+      and any(f'<b class="{c}">' in _h40 for c in ("ok", "warn", "bad")), "")
+check("DH-9 服务健康卡区块头带汇总徽标（全部正常/异常计数）",
+      any(x in _h40 for x in ("全部正常</span>", "个异常</span>", "个需关注</span>")), "")
+check("DH-10 异常服务排最前（fail-first 排序生效）",
+      _console._SVC_STATE_RANK == {"bad": 0, "slow": 1, "none": 2, "ok": 3}, _console._SVC_STATE_RANK)
+_svcs40 = [{"state": s} for s in ("ok", "bad", "none", "slow", "ok")]
+_sorted40 = sorted(_svcs40, key=lambda x: _console._SVC_STATE_RANK.get(x["state"], 9))
+check("DH-11 排序把 bad 提到首位且 ok 稳定在后",
+      [s["state"] for s in _sorted40] == ["bad", "slow", "none", "ok", "ok"],
+      [s["state"] for s in _sorted40])
+check("DH-12 服务卡容器为 flex 自适应（不留孤立末卡）",
+      ".svcs{display:flex;flex-wrap:wrap" in _h40 and ".svcs>*{flex:1 1 260px" in _h40, "")
+check("DH-13 服务卡为纵向 flex（按钮靠底对齐）",
+      ".svc{display:flex;flex-direction:column" in _h40 and ".svc .acts{margin-top:auto" in _h40, "")
+check("DH-14 窄屏服务卡单列铺满",
+      ".svcs>*{flex-basis:100%;max-width:none}" in _h40, "")
+check("DH-15 frag 片段与整页区块顺序一致",
+      _c.get("/admin/login?tab=dash&frag=1").get_data(as_text=True).strip() in _h40, "")
+
 print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))

@@ -206,7 +206,7 @@
       doc.items.forEach(function (x, i) {
         var nm = esc(x.name || '');
         var note = x.note ? esc(x.note) : '';
-        h.push('<div class="row"><div class="idx">' + (x.no || i + 1) + '</div>'
+        h.push('<div class="row"><div class="idx">' + esc(x.no || i + 1) + '</div>'
           + '<div class="nm"><div class="n">' + nm + '</div>'
           + (note ? '<div class="s">备注：' + note + '</div>' : '') + '</div>'
           + '<div class="qty"><b class="mono">' + esc(x.qty == null || x.qty === '' ? '—' : x.qty) + '</b>'
