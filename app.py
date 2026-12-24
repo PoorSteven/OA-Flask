@@ -127,7 +127,11 @@ def _same_origin(origin: str) -> bool:
 
 def _allowed_origin() -> str:
     """只回显白名单里主机名命中的 Origin；EXIT_CORS_REFLECT_ANY=1 时才反射任意来源。"""
-    origin = request.headers.get("Origin") or ""
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin.lower() == "null":
+        # opaque origin / webview 套壳场景浏览器把 Origin 序列化成字面量 "null"，
+        # 没有主机名可比。拦截交给 Cookie SameSite + 后台写守卫，CORS 静默不反射。
+        return ""
     if CORS_REFLECT_ANY:
         return origin or "*"
     if origin and _same_origin(origin):

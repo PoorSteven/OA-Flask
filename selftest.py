@@ -98,13 +98,16 @@ tmpdir = tempfile.mkdtemp()
 calls = {"n": 0}
 
 
+_fake_state = {"v": 1}
+
+
 def fake_query(rid):
     calls["n"] += 1
-    return {"requestid": rid, "v": 1}
+    return {"requestid": rid, "v": _fake_state["v"]}
 
 
 def fake_render(data, data_hash=""):
-    return f"<html><!-- DATA_HASH: {data_hash} --><body>rid={data['requestid']}</body></html>"
+    return f"<html><!-- DATA_HASH: {data_hash} --><body>rid={data['requestid']} v={data.get('v', 1)}</body></html>"
 
 
 r1 = common.generate_or_read_page("1001", tmpdir, "/spa/H5/exit", fake_query, fake_render)
@@ -112,13 +115,20 @@ check("首次生成", r1["action"] == "overwrite_and_read")
 check("首次查库 1 次", calls["n"] == 1)
 
 r2 = common.generate_or_read_page("1001", tmpdir, "/spa/H5/exit", fake_query, fake_render)
-check("TTL 内命中缓存", r2["action"] == "read_existing")
-check("缓存命中不查库", calls["n"] == 1)
+check("TTL 内且数据库未变 → 复用缓存", r2["action"] == "read_existing")
+check("TTL 内也先查库比对指纹", calls["n"] == 2, calls["n"])
+
+# 数据变化（等价于财务审批完成）→ TTL 内也必须立刻覆盖
+_fake_state["v"] = 2
+r3 = common.generate_or_read_page("1001", tmpdir, "/spa/H5/exit", fake_query, fake_render)
+check("TTL 内数据变更 → 立刻覆盖生成", r3["action"] == "overwrite_and_read" and r3["hash"] != r2["hash"], r3)
+check("数据变更后查库 3 次", calls["n"] == 3, calls["n"])
+check("页面内容已更新", "v=2" in open(os.path.join(tmpdir, "1001.html"), encoding="utf-8").read())
 
 time.sleep(1.2)
-r3 = common.generate_or_read_page("1001", tmpdir, "/spa/H5/exit", fake_query, fake_render)
-check("超过 TTL 强制重查", r3["action"] == "overwrite_and_read", r3["msg"])
-check("重查后查库 2 次", calls["n"] == 2)
+r4 = common.generate_or_read_page("1001", tmpdir, "/spa/H5/exit", fake_query, fake_render)
+check("超过 TTL 强制重新渲染", r4["action"] == "overwrite_and_read", r4["msg"])
+check("重查后查库 4 次", calls["n"] == 4, calls["n"])
 
 page = os.path.join(tmpdir, "1001.html")
 check("无 tmp 残留", not [f for f in os.listdir(tmpdir) if f.endswith(".tmp")], str(os.listdir(tmpdir)))
@@ -260,6 +270,61 @@ check("已删除单 → 已作废",
       query_flow_status(_FakeCursor({"currentnodetype": "3", "deleted": 1}), "1") == ("已作废", "bad"))
 check("流程记录不存在 → 流程不存在",
       query_flow_status(_FakeCursor(None), "1") == ("流程不存在", "bad"))
+
+# complete_node：审批中(1) 但完成节点（按 workflow_nodebase.id）已有「批准(logtype=0)」日志 → 抬升为已审批；
+# 无该节点日志 / 没配 complete_node / 已退回(2) 均不抬升。节点名已改为 ID 匹配，重名节点不再误判。
+class _FakeCursorStatus:
+    """status 一行 + requestlog 若干行，验证 complete_node（节点 ID）抬升逻辑。"""
+
+    def __init__(self, status_row, log_rows):
+        self._status = status_row
+        self._logs = log_rows
+        self._stage = "flow.status"
+
+    def execute(self, sql, params=None):
+        self._stage = "flow.complete_node" if "workflow_requestlog" in sql else "flow.status"
+
+    def fetchone(self):
+        return self._status if self._stage == "flow.status" else None
+
+    def fetchall(self):
+        return self._logs
+
+
+# logtype=0（批准）的日志行挂在 nodeid=45（财务审核）；nodeid=44（提交）只有 logtype=2
+_LOG_APPROVE = [
+    {"logtype": "0"},
+    {"logtype": "2"},
+]
+_LOG_NONE = [{"logtype": "2"}]
+check("审批中 + 完成节点(45)已有批准日志 → 已审批/ok",
+      query_flow_status(
+          _FakeCursorStatus({"currentnodetype": "1", "deleted": 0}, _LOG_APPROVE), "1", "45"
+      ) == ("已审批", "ok"))
+check("审批中 + 完成节点(45)无批准日志 → 仍审批中/warn",
+      query_flow_status(
+          _FakeCursorStatus({"currentnodetype": "1", "deleted": 0}, _LOG_NONE), "1", "45"
+      ) == ("审批中", "warn"))
+check("审批中 + 没配完成节点（空串）→ 归档口径，仍审批中",
+      query_flow_status(
+          _FakeCursorStatus({"currentnodetype": "1", "deleted": 0}, _LOG_APPROVE), "1", ""
+      ) == ("审批中", "warn"))
+check("已退回(2) + 完成节点有批准日志 → 仍已退回/bad（异常态不抬升）",
+      query_flow_status(
+          _FakeCursorStatus({"currentnodetype": "2", "deleted": 0}, _LOG_APPROVE), "1", "45"
+      ) == ("已退回", "bad"))
+# 多 ID（逗号分隔）：任一节点命中批准即抬升；非法 token 被 parse_node_id_list 过滤掉不影响判定
+check("审批中 + 完成节点多 ID(45,999,45) 去重后命中 → 已审批/ok",
+      query_flow_status(
+          _FakeCursorStatus({"currentnodetype": "1", "deleted": 0}, _LOG_APPROVE), "1", "45,999,45"
+      ) == ("已审批", "ok"))
+
+import db as _dbmod
+check("parse_node_id_list：逗号/分号/空白分隔 + 非数字过滤 + 去重",
+      _dbmod.parse_node_id_list("45,46；47  48 ,abc,45") == [45, 46, 47, 48],
+      str(_dbmod.parse_node_id_list("45,46；47  48 ,abc,45")))
+check("parse_node_id_list：空串/纯非数字 → 空列表",
+      _dbmod.parse_node_id_list("") == [] and _dbmod.parse_node_id_list("abc, ,，") == [])
 
 print("[8] 724 主表/明细表字段映射（字段名写错会静默出空白页）")
 import services.internal_exit_724 as _m724
@@ -985,6 +1050,41 @@ try:
     check("R-02 同源 Origin 的 POST 正常处理（非 403）", _r.status_code != 403, _r.status_code)
     _r = _ca.post("/admin/alerts/ack", data={"service": "724"}, follow_redirects=False)
     check("R-02 无 Origin/Referer 的 POST 按原约定放行（非 403）", _r.status_code != 403, _r.status_code)
+    # 反代改写 Host 时：Origin=对外地址、Host=127.0.0.1:5000，不应误判跨站
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Origin": "http://oa.jgtec.com.cn", "X-Forwarded-Host": "oa.jgtec.com.cn"},
+                  follow_redirects=False)
+    check("R-02 反代改写 Host（X-Forwarded-Host 一致）放行", _r.status_code != 403, _r.status_code)
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Origin": "http://192.168.70.49:5000", "Host": "127.0.0.1:5000",
+                           "X-Forwarded-Host": "192.168.70.49:5000"},
+                  follow_redirects=False)
+    check("R-02 反代 Host=127.0.0.1 但 X-Forwarded-Host 与 Origin 一致放行",
+          _r.status_code != 403, _r.status_code)
+    # Fetch Metadata：浏览器发的 Sec-Fetch-Site 优先于 Origin/Host 比对
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Origin": "http://192.168.70.49:5000", "Host": "127.0.0.1:5000",
+                           "Sec-Fetch-Site": "same-origin"}, follow_redirects=False)
+    check("R-02 Sec-Fetch-Site=same-origin 即使 Host 被改写也放行", _r.status_code != 403, _r.status_code)
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Sec-Fetch-Site": "cross-site", "Origin": "http://localhost"},
+                  follow_redirects=False)
+    check("R-02 Sec-Fetch-Site=cross-site 一律 403", _r.status_code == 403, _r.status_code)
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Sec-Fetch-Site": "same-origin", "Origin": "http://evil.example"},
+                  follow_redirects=False)
+    check("R-02 Sec-Fetch-Site=same-origin 时 Origin 主机不同仍放行（同源同站，Cookie 受 SameSite 约束）",
+          _r.status_code != 403, _r.status_code)
+    # 反代/浏览器把 Origin 序列化成字面量 "null"（Referrer-Policy: no-referrer 场景）→ 不应误判跨站
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Origin": "null"}, follow_redirects=False)
+    check("R-02 Origin=null（无主机信息）不误判跨站，放行", _r.status_code != 403, _r.status_code)
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Origin": "null", "Referer": "http://evil.example/x.html"}, follow_redirects=False)
+    check("R-02 Origin=null 时回退 Referer，跨站 Referer 仍 403", _r.status_code == 403, _r.status_code)
+    _r = _ca.post("/admin/alerts/ack", data={"service": "724"},
+                  headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"}, follow_redirects=False)
+    check("R-02 Origin=null 但 Sec-Fetch-Site=cross-site 仍 403", _r.status_code == 403, _r.status_code)
 finally:
     _srv.shutdown()
     _srv.server_close()
@@ -1031,15 +1131,25 @@ try:
     _notify._http_post_form = lambda *a, **k: (_sent.append(1) or (True, 200, {"status": True}, ""))
     _notify._get_oa_token = lambda: "tok"
     _notify._token.update(value="tok", exp=time.time() + 3600)
+    # 时刻判定优先读 console_config.json 的 patrol.times（见 probe._patrol_times），
+    # 改 config.PROBE_DAILY_SUMMARY_AT 只在配置中心文件不存在时才回落生效。
+    # 直接把 CONFIG_FILE 指到不存在的临时目录 → 回落 .env → 改 PROBE_DAILY_SUMMARY_AT 才起作用。
+    import console_config as _ccfg_p3
+    _orig_ccfg_file = _ccfg_p3.CONFIG_FILE
+    _ccfg_p3.CONFIG_FILE = os.path.join(_p3_dir, "no_console_config.json")
     config.PROBE_DAILY_SUMMARY_AT = "00:00"
     _notify.ALERT_STATE_FILE = os.path.join(_p3_dir, "alert_state.json")
     _first = _probe._maybe_daily_summary(_d1)
     _second = _probe._maybe_daily_summary(_d1)
     check("R-03 当日首轮发摘要、第二轮不重复", _first is True and _second is False and len(_sent) == 1, (_first, _second, len(_sent)))
-    config.PROBE_DAILY_SUMMARY_AT = "23:59"
-    _notify.ALERT_STATE_FILE = os.path.join(_p3_dir, "alert_state2.json")
+    # 「时刻未到」断言：把配置时刻设到未来 30 分钟，任何 wall-clock 下都未到期（跨日也合法）
+    import datetime as _dt
+    _future = _dt.datetime.now() + _dt.timedelta(minutes=30)
+    config.PROBE_DAILY_SUMMARY_AT = _future.strftime("%H:%M")
+    _ccfg_p3._cache["key"], _ccfg_p3._cache["data"] = None, None
     check("R-03 时刻未到不发摘要", _probe._maybe_daily_summary(_d1) is False)
     config.PROBE_DAILY_SUMMARY_AT = ""
+    _ccfg_p3._cache["key"], _ccfg_p3._cache["data"] = None, None
     check("R-03 配置留空不发摘要", _probe._maybe_daily_summary(_d1) is False)
     _txt = _probe._summary_text(_d2)
     check("R-03 摘要文案含日期/服务正常数/近24h/错误Top", "【OA-Flask巡检】" in _txt and "服务正常" in _txt and "近24h调用" in _txt and "错误 Top" in _txt, _txt)
@@ -1053,6 +1163,7 @@ finally:
     _probe.MAX_HISTORY_LINES = _orig_max
     _notify.ALERT_STATE_FILE = _orig_state_file
     config.PROBE_DAILY_SUMMARY_AT = _orig_daily
+    _ccfg_p3.CONFIG_FILE = _orig_ccfg_file
     _sh.rmtree(_p3_dir, ignore_errors=True)
 
 
@@ -1704,6 +1815,31 @@ try:
     _okh2, _msgh2 = _notify.send_test_message()
     check("R-11 OA 发送失败时由备用 Webhook 兜底",
           _okh2 is True and "兜底" in _msgh2 and len(_hook_calls) == 1, _msgh2)
+
+    # 完成节点现由「服务目录」(console_config.json services 分区) 配置，存 workflow_nodebase.id
+    # 的逗号分隔串（如 "45"），不再存节点名——节点名可重名可改，int 主键才稳定。
+    # 默认全空 = 归档口径（不抬升，零行为变化）；后台在某个流程卡片填了节点 ID 即对该流程启用抬升。
+    import console_config as _cc
+    _cc.reset_section("services")
+    check("R-11 完成节点默认空（服务目录未配，维持归档口径）",
+          _cc.get_service_complete_node("719") == ""
+          and _cc.get_service_complete_node("720") == ""
+          and _cc.get_service_complete_node("724") == "",
+          _cc.get_service_complete_node("719"))
+    _okcn, _whycn = _cc.save_section("services", {"719": {"complete_node": "45,46"}},
+                                     operator="selftest")
+    check("R-11 服务目录可保存 719 完成节点 ID 串", _okcn is True and _whycn == "已保存", _whycn)
+    check("R-11 保存后 get_service_complete_node(719) 实时读到 ID 串（不重启即生效）",
+          _cc.get_service_complete_node("719") == "45,46"
+          and _cc.get_service_complete_node("720") == "",
+          _cc.get_service_complete_node("719"))
+    check("R-11 ID 串能被 parse_node_id_list 正确解析成 int 列表",
+          _dbmod.parse_node_id_list(_cc.get_service_complete_node("719")) == [45, 46])
+    # 留空 = 归档口径
+    _cc.save_section("services", {"719": {"complete_node": ""}})
+    check("R-11 完成节点留空 → get_service_complete_node 返回空串（归档口径）",
+          _cc.get_service_complete_node("719") == "", _cc.get_service_complete_node("719"))
+    _cc.reset_section("services")
 
     # 没有 Webhook 时仍如实失败
     config.ALERT_WEBHOOK_URL = ""
@@ -2817,8 +2953,23 @@ try:
           _res726.get("action") == "overwrite_and_read" and os.path.isfile(_page726), _res726.get("action"))
     check("726 生成页文件内容含数据岛与流程名",
           "物资出门线上审批流程(测试)" in open(_page726, encoding="utf-8").read(), "")
-    _res726b = _o30_render("770001", _p30, "/spa/H5/test-exit", lambda rid: (_ for _ in ()).throw(AssertionError("缓存命中不应再查库")), _m726.build_h5_html_726)
-    check("726 缓存 TTL 内直接复用不查库", _res726b.get("action") == "read_existing", _res726b.get("action"))
+    _q726b = {"n": 0}
+    def _q726_same(rid):
+        _q726b["n"] += 1
+        return _d726 if _q726b["n"] == 1 else dict(_d726, snapshotAt="2099-01-01 00:00:00")
+    _res726b1 = _o30_render("770002", _p30, "/spa/H5/test-exit", _q726_same, _m726.build_h5_html_726)
+    _res726b2 = _o30_render("770002", _p30, "/spa/H5/test-exit", _q726_same, _m726.build_h5_html_726)
+    check("726 TTL 内数据未变 → 复用缓存（但仍查库比对）",
+          _res726b2.get("action") == "read_existing" and _q726b["n"] == 2,
+          (_res726b2.get("action"), _q726b["n"]))
+    _res726b3 = _o30_render("770002", _p30, "/spa/H5/test-exit",
+                            lambda rid: dict(_d726, status="已退回", statusLevel="bad"),
+                            _m726.build_h5_html_726)
+    check("726 TTL 内状态变化 → 立刻覆盖生成",
+          _res726b2.get("hash") != _res726b3.get("hash")
+          and _res726b3.get("action") == "overwrite_and_read"
+          and "已退回" in open(os.path.join(_p30, "770002.html"), encoding="utf-8").read(),
+          _res726b3.get("action"))
 finally:
     _pa30.generate_or_read_page = _o30["gen"]
     _la.ACCESS_LOG_FILE = _o30["access"]
@@ -4186,5 +4337,36 @@ check("DH-14 窄屏服务卡单列铺满",
       ".svcs>*{flex-basis:100%;max-width:none}" in _h40, "")
 check("DH-15 frag 片段与整页区块顺序一致",
       _c.get("/admin/login?tab=dash&frag=1").get_data(as_text=True).strip() in _h40, "")
+
+print("\n[41] 719 新增「指定财务审核」字段 zdcwsh 映射")
+
+from db import resolve_user_names as _run41
+
+class _C41:
+    def __init__(self, names):
+        self._names = names
+    def execute(self, sql, params=None):
+        self._last = params[0] if params else None
+    def fetchone(self):
+        nm = self._names.get(self._last)
+        return {"lastname": nm} if nm else None
+
+_c41 = _C41({38: "胡绍楠", 39: "沈成芳", 41: "章娟"})
+check("多人 id 逗号分隔 → 顿号连接姓名",
+      _run41(_c41, "38,39") == "胡绍楠、沈成芳", _run41(_c41, "38,39"))
+check("单个 id → 单个姓名", _run41(_c41, "38") == "胡绍楠", _run41(_c41, "38"))
+check("中文逗号/分号也能分隔",
+      _run41(_c41, "38，39；41") == "胡绍楠、沈成芳、章娟", _run41(_c41, "38，39；41"))
+check("去空白并忽略空段", _run41(_c41, " 38 , ,39 ") == "胡绍楠、沈成芳", _run41(_c41, " 38 , ,39 "))
+check("None / 空串 / 纯空白 → 空串",
+      (_run41(_c41, None), _run41(_c41, ""), _run41(_c41, "   ")) == ("", "", ""))
+check("查不到的人员返回未知人员(id)",
+      _run41(_c41, "999") == "未知人员(999)", _run41(_c41, "999"))
+
+# 719 主表字段顺序包含新字段且位于车牌与备注之间
+from services.exit_719 import MAIN_FIELD_ORDER_719 as _ord41
+check("719 字段顺序含指定财务审核", "指定财务审核" in _ord41, _ord41)
+check("指定财务审核排在车牌号码之后、备注之前",
+      _ord41.index("车牌号码") < _ord41.index("指定财务审核") < _ord41.index("备注"), _ord41)
 
 print("\n全部通过  共 %d 条 PASS" % globals().get("_PASS_N", 0))
