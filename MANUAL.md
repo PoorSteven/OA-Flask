@@ -1,14 +1,18 @@
 # 出入厂单据核验 API · 架构与使用手册
 
-> 适用版本：本仓库当前代码（2026-12 迭代后）。覆盖 719 / 720 / 724 / 726 四类单据（726 为毕业演示用测试流程）。
+> 适用版本：**v1.1.0**（2026-12 迭代后）。覆盖 719 / 720 / 724 / 726 四类单据（726 为毕业演示用测试流程）。
+> 版权：By：胡绍楠 制作。
 > 本文与代码同步维护 —— 改了架构就改这里，别让它变成传说。
+
+**版本沿革**：`1.0.0` 首版上线（四流程 H5 核验 + 只读查库 + 运维后台）；**`1.1.0`**（当前）完成节点 ID 化（仅 719/720/724）、720 上级主管 `sjzg`、后台 security「异常请求」面板与宝塔日志路径、`_render_security()` 日志缺失 500 修复、selftest 831 条。版本号取值优先级 `APP_VERSION` > `version.json` > `1.1.0`。
 
 **本迭代变更速览（相对上一版手册）：**
 
 - **完成节点 ID 化**：流程「完成节点」配置从「填中文节点名」改为「填 `workflow_nodebase.id`」，判定走 `nodeid IN (...)` 精确匹配（不再依赖中文 LIKE，彻底避开 cp936 下中文 LIKE 恒 0 行的坑）。**仅 719 / 720 / 724 生效**；726 是毕业演示用测试流程，仍只按 `currentnodetype=3` 归档口径，不套用节点 ID 抬升逻辑，未来新增流程也不默认套用（接入时在 service 里显式传 `complete_node` 才生效）。
 - **720 新增「上级主管」字段 `sjzg`**：主表取值后经 `resolve_user_name` 解析为姓名，模板 `temp_exit_720.html` 已展示。
-- **后台新增 security「异常请求」面板**：解析 gunicorn error log 里的非法请求行，按 IP / 攻击类型聚合，标注云厂商来源线索，供管理员看谁在扫。
-- **R-03 时钟相关自测修正**：修正了自测里依赖当前时钟的断言，避免跨天/跨时区抖动，自测现在 825 条全部通过。
+- **后台新增 security「异常请求」面板**：解析 gunicorn error log 里的非法请求行，按 IP / 攻击类型聚合，标注云厂商来源线索，供管理员看谁在扫。日志路径按 `EXIT_GUNICORN_ERROR_LOG` → `/www/wwwlogs/python/OA-Flask/gunicorn_error.log` → `logs/gunicorn_error.log` 取第一个存在的；日志缺失/为空时页签照常渲染（不再 500）。
+- **R-03 时钟相关自测修正**：修正了自测里依赖当前时钟的断言，避免跨天/跨时区抖动；随后补充 security 缺日志/空日志两条断言，自测现在 831 条全部通过。
+- **版权署名**：只在后台运维页体现——每个页面页脚与登录页 hero 底部写「By：胡绍楠 制作」，唯一来源 `config.APP_AUTHOR`。四个 H5 凭证页（719/720/724/726）**不带署名**，保持单据本身的业务干净度。
 - **数据库权限补充**：只读账号 GRANT SELECT 补充 `workflow_base`、`workflow_flownode`（后台列可选完成节点、节点 ID 解析都要用），完整表清单见 7.1。
 - 后台页签现为 6 个：大盘 / 服务目录 / 日志审计 / 告警 / 系统设置 / 异常请求；统一后台入口、写操作守卫、告警巡检与消息模板、后台导出等详见第 6、10 章。
 
@@ -101,7 +105,7 @@ OA-Flask/
 ├── metrics.py                 进程内指标计数器 + Prometheus 文本输出
 ├── sysmon.py                  宿主机监控采集（CPU/内存/磁盘/负载/进程/日志目录，趋势写 logs/sys_metrics.jsonl），供后台系统卡片
 ├── db_check.py                数据库连通性诊断，把错误码翻译成处置建议（ERROR_HINTS）
-├── selftest.py                825 条逻辑自检，不连库，含健康端点/追踪/时钟稳定性断言
+├── selftest.py                831 条逻辑自检，不连库，含健康端点/追踪/时钟稳定性断言
 ├── deploy_common.py           部署参数唯一口径（WORKERS/THREADS/TIMEOUT/BIND/PORT 等）
 ├── gunicorn_conf.py           生产 gunicorn 配置（chdir/user/sync/pidfile/日志路径）
 ├── start.sh                   服务器：启动 gunicorn（参数取自 deploy_common，可被 .env 覆盖）
@@ -542,7 +546,7 @@ build_h5_html_720 = make_h5_builder(TEMPLATE_FILE)  # 模块级 builder，签名
 **`GET /healthz`**（存活探针，永远 200，不查库）：
 
 ```json
-{"status":"ok","version":"1.0.0","uptime_seconds":12345,"timestamp":"2026-12-24 10:00:00"}
+{"status":"ok","version":"1.1.0","uptime_seconds":12345,"timestamp":"2026-12-24 10:00:00"}
 ```
 
 进程能响应就说明活着；不依赖数据库，适合给 systemd/K8s/Docker `HEALTHCHECK` 用（Dockerfile 即探测它）。
@@ -626,7 +630,8 @@ build_h5_html_720 = make_h5_builder(TEMPLATE_FILE)  # 模块级 builder，签名
 | `LOG_LEVEL` | `INFO` | 根日志级别（`logging.basicConfig(force=True)`） |
 | `LOG_MAX_BYTES` | `20971520`（20MB） | 访问日志轮转阈值 |
 | `LOG_KEEP_COUNT` | `10` | 轮转保留份数（`api_access_{YYYYmmdd_HHMMSS}.jsonl`） |
-| `APP_VERSION` | `1.0.0` | 版本号；优先级 env > `version.json` > 内置 |
+| `APP_VERSION` | `1.1.0` | 版本号；优先级 env > `version.json` > 内置 |
+| `APP_AUTHOR` | `胡绍楠` | 非环境变量常量（`config.py`），后台页脚署名来源 |
 | `APP_GIT_COMMIT` | `unknown` | 提交号；同上 |
 | `APP_TZ` | `Asia/Shanghai` | 时区（仅 `tzset` 平台生效） |
 | `BIND` | `127.0.0.1` | 仅 `start.sh` 读取（它自己 grep `.env` 里的这一行），gunicorn 绑定地址；`deploy_common.py` 的 `BIND` 为 `0.0.0.0` |
@@ -1008,7 +1013,7 @@ Nginx 反代要点（详见 `DEPLOY_UBUNTU.md`）：`proxy_pass http://127.0.0.1
 14. **指标不持久**：重启归零，长期趋势只能看 `api_access.jsonl` 聚合（大盘 24h 统计）或外部抓取 Prometheus。
 15. **后台是服务端渲染单页（字符串拼接 HTML）**：无前端框架、无 API 化，页面逻辑集中在 `console_admin.py`（约 3500 行），扩展新页签需改这个巨大文件；模块头 docstring 仍只列旧 4 页签（`TABS` 已 6 个），属于已知文档滞后。
 16. **安全面板依赖 gunicorn errorlog**：只解析 `Invalid request from ip=...` 这类格式；换了部署形态（如 uwsgi、容器 stdout）时该面板会显示无数据（`log_missing` 或空列表）。IP 归因是静态前缀表（18 条云厂商），未命中统一归为「未知来源（疑似海外 VPS/僵尸网络）」，不是精确威胁情报。
-17. **自测 825 条不连真实库**：`selftest.py` 用 mock/替身校验逻辑与契约，能挡住回归与契约漂移，但挡不住「SQL 字段名与真实库不一致」「授权缺失」——这两类只有 `probe.py` 和接口实测能发现。
+17. **自测 831 条不连真实库**：`selftest.py` 用 mock/替身校验逻辑与契约，能挡住回归与契约漂移，但挡不住「SQL 字段名与真实库不一致」「授权缺失」——这两类只有 `probe.py` 和接口实测能发现。
 18. **文档与配置模板的滞后**：`DEPLOY_UBUNTU.md` 里 systemd 示例仍是旧参数（`--workers 2 --timeout 30`）、`app.py` 绑地址说明仍是 `127.0.0.1`；`.env.example` 残留已下线的 `AI_DETECT_TOKEN`、GRANT 注释少列部分表（本文与代码为准）。这类不一致每次迭代都要手工对齐，尚无自动校验。
 19. **依赖版本偏旧**：`Flask 2.3.2 / pymssql 2.4.6 / gunicorn 23.0.0 / rsa 4.9.1 / waitress 2.1.2 / python-dotenv 1.0.1` 均为锁定版本，无自动化依赖巡检，升级需手工回归。
 20. **告警通道单点**：OA 消息与 Webhook 二者状态机在同一份 `alert_state.json`，没有重试队列；发送失败只记 `notify.jsonl`，没有补偿重放机制。
@@ -1019,6 +1024,14 @@ Nginx 反代要点（详见 `DEPLOY_UBUNTU.md`）：`proxy_pass http://127.0.0.1
 - 不生成/不管理二维码。
 - 不做电子签章，不主张法律效力。
 - 不做多租户、不做用户权限体系 —— 内网单团队运维工具定位。
+
+---
+
+**版权与署名**
+
+- 本项目由 **胡绍楠** 制作（By：胡绍楠 制作）。
+- 署名只出现在**后台运维界面**：每个页面页脚与登录页 hero 底部（`config.APP_AUTHOR`）。四个 H5 单页凭证（`exit_719.html` / `temp_exit_720.html` / `internal_exit.html` / `test_exit_726.html`）不展示署名，`selftest.py` 已加断言确保模板内不出现作者名。
+- `/healthz` 与 `/readyz` 响应不含署名，仅含 `version`/`commit`；后台只读，不建议把署名做成可配置项。
 
 ---
 

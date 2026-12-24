@@ -238,6 +238,14 @@ from console_admin import render_login_page as _render_login_page
 _login_html = _render_login_page("/admin/login")
 check("登录页 CSS 已成单大括号（无 {{ 残留）且带样式", "{{" not in _login_html and "<style>" in _login_html and ".login-card{" in _login_html)
 
+# 版权署名：config.APP_AUTHOR 唯一来源；只在后台（登录页/页脚）出现，H5 凭证页不带署名
+import config as _cfg_author
+check("APP_AUTHOR 为 胡绍楠", _cfg_author.APP_AUTHOR == "胡绍楠", _cfg_author.APP_AUTHOR)
+check("登录页渲染署名", "By：胡绍楠 制作" in _login_html, "")
+check("四个 H5 凭证模板不含署名",
+      not any("胡绍楠" in _io.open(_os.path.join(_BASE, "templates", _t), encoding="utf-8").read()
+              for _t in ("exit_719.html", "temp_exit_720.html", "internal_exit.html", "test_exit_726.html")))
+
 
 print("[7] 流程状态映射（未归档不得显示为已审批）")
 from db import query_flow_status
@@ -1471,6 +1479,7 @@ try:
     _h9 = _r.get_data(as_text=True)
     check("R-09 大盘页脚显示版本号与 commit",
           _r.status_code == 200 and "v2.3.4" in _h9 and "abc1234" in _h9 and 'class="foot"' in _h9, _r.status_code)
+    check("大盘页脚显示署名 By：胡绍楠 制作", "By：胡绍楠 制作" in _h9, "")
     check("R-09 大盘页脚显示最近发布", "最近发布" in _h9 and "badline-ok" in _h9, "")
     _r = _c9.get("/admin/login?tab=settings")
     _h9s = _r.get_data(as_text=True)

@@ -98,7 +98,9 @@ SQLSERVER_CONFIG = {
 }
 
 # 应用版本：/healthz 响应暴露，方便核对线上到底跑哪一版（毕设答辩也能截图自证）
-# R-09：优先环境变量 APP_VERSION，其次同目录 version.json（deploy.ps1 生成），缺省 1.0.0
+# R-09：优先环境变量 APP_VERSION，其次同目录 version.json（deploy.ps1 生成），缺省 1.1.0
+# 1.1.0：完成节点 ID 化、720 上级主管、后台 security 异常请求面板（相对 1.0.0）
+APP_AUTHOR = "胡绍楠"
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 
 
@@ -124,7 +126,7 @@ def _read_git_commit(version_meta: dict | None = None) -> str:
 
 
 _VER_META = _read_version_file()
-APP_VERSION = (os.getenv("APP_VERSION") or str(_VER_META.get("version") or "") or "1.0.0").strip() or "1.0.0"
+APP_VERSION = (os.getenv("APP_VERSION") or str(_VER_META.get("version") or "") or "1.1.0").strip() or "1.1.0"
 APP_GIT_COMMIT = _read_git_commit(_VER_META)
 DEPLOY_LOG_FILE = os.path.join(LOG_DIR, "deploy.jsonl")
 

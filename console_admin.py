@@ -39,7 +39,7 @@ from flask import Blueprint, Response, jsonify, redirect, request
 import config as _config
 import metrics as _metrics
 from auth_admin import is_admin_allowed, is_authenticated, require_admin
-from config import APP_GIT_COMMIT, APP_VERSION
+from config import APP_AUTHOR, APP_GIT_COMMIT, APP_VERSION
 from flows import FLOWS
 from logger_admin import aggregate_logs_since, read_recent_logs, trim_jsonl_if_needed
 from probe import INTERVAL as PROBE_INTERVAL, get_health, load_cached, read_history
@@ -1403,7 +1403,7 @@ def _shell_html(active: str, body: str, script: str = "") -> str:
     </header>
     <main class="wrap">
       {body}
-      <div class="foot"><span>v{escape(APP_VERSION)} · commit <code>{escape(APP_GIT_COMMIT)}</code></span><span>{escape(_foot_deploy_text())}</span></div>
+      <div class="foot"><span>v{escape(APP_VERSION)} · commit <code>{escape(APP_GIT_COMMIT)}</code></span><span>By：{escape(APP_AUTHOR)} 制作 · {escape(_foot_deploy_text())}</span></div>
     </main>
   </div>
 </div>
@@ -1430,7 +1430,7 @@ def render_login_page(next_path: str, msg: str = "", msg_kind: str = "err") -> s
       <li>探针每轮自动巡检，异常经 OA 消息通道通知</li>
       <li>所有写操作留审计，口令不落页面</li>
     </ul>
-    <div class="hero-foot">v{escape(APP_VERSION)} · 内网运维专用</div>
+    <div class="hero-foot">v{escape(APP_VERSION)} · By：{escape(APP_AUTHOR)} 制作 · 内网运维专用</div>
   </section>
   <section class="login-panel">
     <div class="login-card">
