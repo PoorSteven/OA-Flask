@@ -487,7 +487,7 @@ build_h5_html_720 = make_h5_builder(TEMPLATE_FILE)  # 模块级 builder，签名
 | `logs` | 日志审计 | 访问日志分页/筛选（单号、路径、动作、含归档）、聚合统计 |
 | `alerts` | 告警 | 五个子页签：告警记录 / 巡检配置 / 巡检历史 / 消息模板 / 告警配置 |
 | `settings` | 系统设置 | 改口令、当前生效配置、宿主机只读信息、最近发布记录、运维审计（分页+导出）、登录审计（分页+导出） |
-| `security` | 异常请求 | 解析 gunicorn 错误日志里的非法请求：按类型（RDP 探测 / SSH 探测 / HTTP/2 探测 / 畸形 LF / 空请求 / 其它）与来源 IP（Top10，标注云厂商前缀或「未知来源」）聚合，显示最近 7 天、最多 200 条事件 |
+| `security` | 异常请求 | 解析 gunicorn 错误日志里的非法请求：按类型（RDP 探测 / SSH 探测 / HTTP/2 探测 / 畸形 LF / 空请求 / 其它）与来源 IP（Top10，标注云厂商前缀或「未知来源」）聚合，显示最近 7 天、最多 200 条事件。日志路径解析顺序：环境变量 `EXIT_GUNICORN_ERROR_LOG` → 线上宝塔路径 `/www/wwwlogs/python/OA-Flask/gunicorn_error.log` → 仓库 `logs/gunicorn_error.log`（取首个存在的文件） |
 
 **登录与会话（`auth_admin.py`）**
 
@@ -894,7 +894,7 @@ build_h5_html_720 = make_h5_builder(TEMPLATE_FILE)  # 模块级 builder，签名
 |---|---|---|
 | 开发 | `python app.py` | Flask 自带服务器；`EXIT_DEV_HOST` 默认 `0.0.0.0`、`EXIT_DEV_PORT=5000`（注意默认对外监听，只在隔离网络用） |
 | 生产脚本 | `bash start.sh` | 读 `deploy_common` 配置 + `.env` 的 `BIND=` 行（只 grep 这一行，不 source，默认 `127.0.0.1`）；校验 venv 与 `.env`；预建 `logs/` 与四个输出目录；前台 `gunicorn --capture-output app:app`，日志写 `$APP_DIR/logs/gunicorn_access.log` / `gunicorn_error.log` |
-| systemd | `ExecStart=/www/wwwroot/OA-Flask/start.sh` | 由 `start.sh` 决定参数；注意 `gunicorn_conf.py` 预设 chdir `/www/wwwroot/OA-Flask`、user `www`、accesslog 在 `/www/wwwlogs/python/OA-Flask/gunicorn_acess.log`（文件名拼写保持原样，后台安全面板读 `logs/gunicorn_error.log` 路径需留意） |
+| systemd | `ExecStart=/www/wwwroot/OA-Flask/start.sh` | 由 `start.sh` 决定参数；注意 `gunicorn_conf.py` 预设 chdir `/www/wwwroot/OA-Flask`、user `www`、accesslog 在 `/www/wwwlogs/python/OA-Flask/gunicorn_acess.log`（文件名拼写保持原样）、errorlog 在 `/www/wwwlogs/python/OA-Flask/gunicorn_error.log`；后台安全面板按该宝塔路径优先解析，找不到才回退 `logs/gunicorn_error.log` |
 | Docker | `docker build -t oa-flask .` / `docker run -e OA_DB_PASSWORD=... -p 5000:5000 oa-flask` | `python:3.12-slim`、`APP_TZ=Asia/Shanghai`、非 root `appuser(10001)`、`HEALTHCHECK` 打 `/healthz`、CMD 用 `gunicorn $(python -m deploy_common) ... app:app` |
 
 蓝绿/多实例时注意：**告警状态与静默 `logs/alert_state.json`、告警记录 `logs/alerts.jsonl`、配置 `logs/console_config.json` 都是本机文件**，多实例不共享；建议只让一个实例跑 `probe.py`。

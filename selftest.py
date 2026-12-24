@@ -814,6 +814,27 @@ finally:
     except OSError:
         pass
 
+# security 页签：日志缺失/为空时也必须渲染成功（det_table 未初始化曾致线上 500）
+_orig_sec_log = _console._SECURITY_LOG_FILE
+try:
+    _console._SECURITY_LOG_FILE = os.path.join(tempfile.gettempdir(), "no_such_gunicorn_error.log")
+    with _app.test_request_context("/admin/login?tab=security"):
+        _sec_html = _console._render_security()
+    check("security 日志文件不存在时渲染不抛异常并提示缺失", "日志文件不存在" in _sec_html, len(_sec_html))
+
+    _sec_empty = _tf.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8")
+    _sec_empty.close()
+    _console._SECURITY_LOG_FILE = _sec_empty.name
+    with _app.test_request_context("/admin/login?tab=security"):
+        _sec_html2 = _console._render_security()
+    check("security 日志为空时渲染不抛异常且无明细表", "最近异常请求明细" not in _sec_html2, len(_sec_html2))
+finally:
+    _console._SECURITY_LOG_FILE = _orig_sec_log
+    try:
+        os.unlink(_sec_empty.name)
+    except (OSError, UnboundLocalError):
+        pass
+
 # 限流：窗口内失败满阈值锁定（隔离测试 IP，不污染后续）
 _authz._login_state.clear()
 for _ in range(5):

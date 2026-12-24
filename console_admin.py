@@ -124,8 +124,22 @@ _ERROR_LABEL = {
 }
 
 # ── 异常请求（gunicorn Invalid request 解析） ──────────────────────────────
-# gunicorn error log 路径：reload.sh 固定写到 $APP_DIR/logs/gunicorn_error.log
-_SECURITY_LOG_FILE = os.path.join(_config.LOG_DIR, "gunicorn_error.log")
+# gunicorn error log 位置：线上 gunicorn_conf.py 的 errorlog 指向 /www/wwwlogs/python/OA-Flask/gunicorn_error.log；
+# start.sh / reload.sh 自起时写 $APP_DIR/logs/gunicorn_error.log。按「环境变量 → 线上路径 → 仓库 logs/」解析。
+_GUNICORN_ERROR_LOG_BAOTA = "/www/wwwlogs/python/OA-Flask/gunicorn_error.log"
+
+
+def _security_log_file() -> str:
+    env = (os.getenv("EXIT_GUNICORN_ERROR_LOG") or "").strip()
+    if env:
+        return env
+    for p in (_GUNICORN_ERROR_LOG_BAOTA, os.path.join(_config.LOG_DIR, "gunicorn_error.log")):
+        if os.path.isfile(p):
+            return p
+    return _GUNICORN_ERROR_LOG_BAOTA
+
+
+_SECURITY_LOG_FILE = _security_log_file()
 
 # 类型标签（按请求内容特征判断，用于聚合展示）
 _SEC_TYPE_RULES: list[tuple[str, str, str]] = [
@@ -199,15 +213,16 @@ def parse_security_events(limit: int = 200, days: int = 7) -> dict:
 
     events: list[dict] = []
     total_in_window = 0
+    log_path = _SECURITY_LOG_FILE
 
-    if not os.path.isfile(_SECURITY_LOG_FILE):
+    if not os.path.isfile(log_path):
         return {"events": [], "by_ip": {}, "by_type": {}, "total": 0,
                 "window": f"近{days}天", "log_missing": True}
 
     try:
         # 文件通常不大（几 MB 以内），直接读全部；过大时只取末尾 5MB
-        size = os.path.getsize(_SECURITY_LOG_FILE)
-        with open(_SECURITY_LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+        size = os.path.getsize(log_path)
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
             if size > 5 * 1024 * 1024:
                 f.seek(size - 5 * 1024 * 1024)
                 f.readline()  # 丢弃不完整首行
@@ -2973,6 +2988,7 @@ def _render_security() -> str:
             f"<td class=\"mono\" style=\"font-size:11px;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\" title=\"{escape(e['content'])}\">{escape(e['content'])}</td>"
             f"</tr>"
         )
+    det_table = ""
     if det_rows:
         det_table = f"""
 <div class="card"><div class="hd"><h3>最近异常请求明细（新→旧，最多 50 条）</h3></div>
@@ -3007,7 +3023,7 @@ def _render_security() -> str:
 
     body = f"""
 <div class="page">
-<h2>异常请求监控 <span class="legend">数据源：logs/gunicorn_error.log · 近{days}天 · 共 {total} 条</span></h2>
+<h2>异常请求监控 <span class="legend">数据源：{escape(_SECURITY_LOG_FILE)} · 近{days}天 · 共 {total} 条</span></h2>
 <div class="subtabs" style="margin-bottom:16px">{days_opts}</div>
 {type_row}
 {ip_table}
