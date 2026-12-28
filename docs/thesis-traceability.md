@@ -13,7 +13,7 @@
 | R3 | 单号参数在进 SQL 前被拦（防注入/防全表扫） | 纯数字/≤18 位/≤2^31-1 白名单 + int 直比走索引 | `routes/permit_api.py::is_valid_request_id`；各 service `int(requestid)` | selftest [4] 取参兼容与校验 |
 | R4 | 错误可分级重试（404 不重试、503 可重试） | HTTP 码分级 + `DbError.stage` 定位出错步骤 + 错误码翻译 | `db.py::DbError`；`db_check.py::ERROR_HINTS`；`permit_api.handle_build_route` | selftest [10][11] 错误码提取与 503 翻译 |
 | R5 | 页面被篡改/链接被挪用不可行 | HMAC 签名（默认关，OA 自拼路径时开启会全站 403 的取舍已在手册写明） | `services/common.py::sign_page/verify_page_token` | selftest [1][1b][2] 签名/过期/TTL=0 |
-| R6 | 缓存期内改数据不查库（门卫扫码 1 秒出页） | TTL 短路 + 指纹只做变更文案不做决策 | `services/common.py::generate_or_read_page`、`calc_doc_fingerprint` | selftest [3] TTL 行为 |
+| R6 | 审批状态变化后单页实时一致（不出现旧「审批中」页） | 每次先查库算指纹；指纹一致且 TTL 内才复用缓存，不一致立即重渲染覆盖 | `services/common.py::generate_or_read_page`、`calc_doc_fingerprint` | selftest [3] 指纹一致复用 + 指纹变化即时覆盖 |
 | R7 | 全链路可观测：一次请求能串起来看 | 请求追踪 ID（`X-Request-Id` 回写 + jsonl `trace_id` + 日志格式 `[trace_id]`） | `app.py::_new_trace_id/_TraceIdFilter`；`logger_admin.py::record_api_log` 统一注入 | selftest [12] 追踪头透传/替换不合规值 |
 | R8 | 进程存活与就绪可被机器探活 | `/healthz` 不碰 DB；`/readyz` 只读探针缓存 fail-closed | `app.py::healthz/readyz`；`probe.py::run_checks/load_cached` | selftest [12] 两端点状态码断言 |
 | R9 | 数据库不可用时探针变红且能直接处置 | 探针跑真实查询函数（非另写 SQL）+ 错误码/阶段展开 | `probe.py::check_flow`；`console_admin.py::_render_logs` 探针面板 | `/admin/login?tab=logs` 面板 + `python probe.py` CLI 退出码 |
