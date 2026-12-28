@@ -81,7 +81,7 @@
 - 根目录：`SPA_ROOT_DIR`，默认 `BASE_DIR/data/www/spa`，应用环境变量 `SPA_ROOT_DIR` 可覆盖。
 - 目录不存在时按需创建：`build` 出页前 `os.makedirs(output_dir, exist_ok=True)`；启动自检 `flows.validate_registry()` 也会检查并创建；`start.sh` 预建四个目录（含 `H5/test-exit`）。
 - 写入方式：临时文件 + `os.replace` 原子替换，并发读永远读到完整文件。
-- 缓存：每次 build 请求都先查库算指纹。文件存在、mtime 在 `EXIT_CACHE_TTL_SECONDS`（默认 86400 秒）内、且旧指纹 == 新指纹 → 直接读缓存，返回 `action=read_existing`；指纹不一致（审批流转/表单修改）立即重渲染覆盖，不等 TTL；超 TTL 也强制重渲染。数据库不可用抛 `DbError`（503），已落盘的静态页仍可经 `/spa/` 直接访问。
+- 缓存：文件存在且 mtime 在 `EXIT_CACHE_TTL_SECONDS`（默认 86400 秒 = 24 小时）内则直接复用，不查库，返回 `action=read_existing`；过期才重新查库，指纹变化则覆盖。要强制刷新删掉该 html 即可。
 
 ---
 

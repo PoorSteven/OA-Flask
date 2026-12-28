@@ -37,7 +37,7 @@ $excl = @(
 
 # 1.5 R-09 版本与发布记录：构建时写 version.json（版本 + git 短提交号），随包上传
 $verFile = Join-Path $PSScriptRoot "version.json"
-$ver = if ($env:APP_VERSION) { $env:APP_VERSION.Trim() } else { "1.1.0" }
+$ver = if ($env:APP_VERSION) { $env:APP_VERSION.Trim() } else { "1.0.0" }
 $commit = "unknown"
 try {
     $g = (& git rev-parse --short HEAD 2>$null)

@@ -192,8 +192,6 @@ GRANT SELECT ON dbo.formtable_main_726_dt1 TO oaflask;
 GRANT SELECT ON dbo.workflow_requestbase   TO oaflask;
 GRANT SELECT ON dbo.workflow_requestlog    TO oaflask;
 GRANT SELECT ON dbo.workflow_nodebase      TO oaflask;
-GRANT SELECT ON dbo.workflow_base           TO oaflask;
-GRANT SELECT ON dbo.workflow_flownode       TO oaflask;
 GRANT SELECT ON dbo.workflow_bill          TO oaflask;
 GRANT SELECT ON dbo.workflow_billfield     TO oaflask;
 GRANT SELECT ON dbo.workflow_selectitem    TO oaflask;
