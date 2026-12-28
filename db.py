@@ -168,6 +168,20 @@ def resolve_user_name(cursor, raw_val) -> str:
     return f"未知人员({uid})"
 
 
+def resolve_user_names(cursor, raw_val) -> str:
+    """多人字段（逗号/分号分隔的人员 id）转「张三、李四」。空值返回空串。
+
+    泛微 type=17 浏览按钮在库里存 text，多人是 `id1,id2,id3`，单人就是 `id`。
+    """
+    if raw_val is None:
+        return ""
+    s = str(raw_val).strip()
+    if not s:
+        return ""
+    parts = [p.strip() for p in re.split(r"[,，;；、\s]+", s) if p.strip()]
+    return "、".join(resolve_user_name(cursor, p) for p in parts)
+
+
 def resolve_org_name(cursor, raw_val, kind: str) -> str:
     """组织 id 转名称。kind="company" 查 hrmsubcompany，"dept" 查 hrmdepartment。
 
@@ -231,14 +245,43 @@ def resolve_select_label(cursor, table_name: str, field_name: str, raw_val) -> s
     return s
 
 
-def query_flow_status(cursor, req_id: int) -> tuple:
+def parse_node_id_list(raw: str) -> list:
+    """把「逗号分隔的节点 ID」字符串解析成去重后的 int 列表（保持出现顺序）。
+
+    空串/全空白 → []。非数字 token 忽略；重复 ID 只留首个，避免 SQL IN 冗余。
+    供后台「完成节点」输入框的解析与校验共用（console_config 只校验格式，
+    实际命中判定在 query_flow_status 里走 nodeid IN(...)，与中文 LIKE 约束自洽）。
+    """
+    out = []
+    seen = set()
+    for tok in re.split(r"[,，;；\s]+", str(raw or "").strip()):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if not tok.isdigit():
+            continue
+        nid = int(tok)
+        if nid in seen:
+            continue
+        seen.add(nid)
+        out.append(nid)
+    return out
+
+
+def query_flow_status(cursor, req_id: int, complete_node: str = "") -> tuple:
     """返回 (状态文案, 严重级别)，级别 ok/warn/bad 决定前端横幅颜色。
 
     currentnodetype 是 E9 的流程态：0 未提交、1 审批中、2 已退回、3 已归档。
     门卫扫的是纸面单，未归档的单子绝不能显示成"已审批"，否则等于放行未批物资。
 
-    参数用 int 直接比 requestid：该列本身是 int，
-    `CAST(requestid AS NVARCHAR(64)) = %s` 会让索引失效，走全表扫描。
+    complete_node：可选「完成节点」的 ID 串（workflow_nodebase.id，逗号分隔，
+    后台服务目录里只填 ID，节点名只在渲染时做展示，不做匹配依据）。
+    给了则放宽口径 —— 只要流转日志里该节点（按 nodeid 精确 IN 匹配）已出现一条
+    「批准(logtype=0)」记录，即使 currentnodetype 仍是 1(审批中)、流程尚未归档，
+    也直接抬升为「已审批/ok」。后续增删中间节点、节点改名/重名都不影响，
+    因为匹配的是稳定的 int 主键，不是会重名的节点名。
+    留空 = 老行为，只有归档(3)才算完成。
+    参数用 int 直接比 requestid：该列本身是 int，CAST 成 NVARCHAR 会让索引失效。
     """
     run_query(
         cursor, "flow.status",
@@ -251,12 +294,90 @@ def query_flow_status(cursor, req_id: int) -> tuple:
     if str(row.get("deleted") or "0").strip() == "1":
         return "已作废", "bad"
     ntype = str(row.get("currentnodetype") or "").strip()
-    return {
+    base = {
         "0": ("待提交", "warn"),
         "1": ("审批中", "warn"),
         "2": ("已退回", "bad"),
         "3": ("已审批", "ok"),
     }.get(ntype, ("状态未知", "bad"))
+    # 归档(3)已是最完成态，或没配完成节点，直接返回老口径
+    if ntype == "3" or not complete_node:
+        return base
+    # 已退回(2)是异常态，不因完成节点被抬升（退回的单子必须人工处理）
+    if ntype == "2":
+        return base
+    hit = _has_node_approved(cursor, req_id, parse_node_id_list(complete_node))
+    if hit:
+        return ("已审批", "ok")
+    return base
+
+
+def _has_node_approved(cursor, req_id: int, node_ids: list) -> bool:
+    """流程在给定节点 ID 集合上是否已有一条「批准」(logtype=0) 的流转日志。
+
+    用 nodeid IN (...) 精确匹配（int 主键，不走 SQL LIKE，避免 cp936 下中文 LIKE
+    恒 0 行的坑），命中任一目标节点且 logtype=0 即视为已完成审批。
+    node_ids 为空时直接返回 False（调用方已过滤空串，这里是防御性兜底）。
+    """
+    ids = [i for i in node_ids if isinstance(i, int) and i > 0]
+    if not ids:
+        return False
+    placeholders = ",".join(["%s"] * len(ids))
+    run_query(
+        cursor, "flow.complete_node",
+        f"""
+        SELECT l.logtype
+        FROM workflow_requestlog l
+        WHERE l.requestid = %s AND l.nodeid IN ({placeholders})
+        """,
+        (req_id,) + tuple(ids),
+    )
+    for r in cursor.fetchall():
+        code = str(r.get("logtype") or "").strip().lower()
+        if code == "0":
+            return True
+    return False
+
+
+def query_flow_node_options(cursor, bill_table: str) -> list:
+    """列出某流程（泛微主表名）在 OA 侧的全部可选审批节点，返回 [(id, nodename)]。
+
+    链路（全部走 int 主键 JOIN，无中文 LIKE，与 cp936 约束自洽；关联列名均与
+    query_flow_logs / resolve_select_label 里已在线上验证过的用法一致）：
+    workflow_bill(tablename) → billid → workflow_base(id, formid=billid) →
+    workflowid → workflow_flownode(workflowid, nodeid) → workflow_nodebase(id, nodename)。
+    用于后台服务目录把「该流程能选哪些完成节点」渲染成 ID→名称对照，
+    操作员只填 ID、不用记节点名。查不到（表名写错/无权限）返回空列表，
+    调用方自行决定降级展示，不抛异常。
+    """
+    try:
+        run_query(
+            cursor, "flow.node_options",
+            """
+            SELECT DISTINCT n.id, ISNULL(n.nodename, CAST(n.id AS NVARCHAR(32))) AS nodename
+            FROM workflow_nodebase n
+            INNER JOIN workflow_flownode fn ON fn.nodeid = n.id
+            INNER JOIN workflow_base b ON b.id = fn.workflowid
+            INNER JOIN workflow_bill f ON f.id = b.formid
+            WHERE LOWER(f.tablename) = LOWER(%s)
+            ORDER BY n.id ASC
+            """,
+            (str(bill_table or ""),),
+        )
+        rows = cursor.fetchall()
+        out = []
+        for r in rows:
+            nid = r.get("id")
+            try:
+                nid = int(nid)
+            except (TypeError, ValueError):
+                continue
+            name = str(r.get("nodename") or "").strip()
+            out.append((nid, name or f"节点{nid}"))
+        return out
+    except Exception:
+        logger.exception("查询流程可选节点失败，table=%s", bill_table)
+        return []
 
 
 def query_flow_logs(cursor, req_id: int) -> list:

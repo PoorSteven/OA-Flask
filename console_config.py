@@ -49,13 +49,14 @@ DEFAULT_SERVICES = {
     "db": {"display_name": "数据库", "enabled_check": True, "enabled_alert": True,
            "slow_ms": 3000, "note": "", "in_daily_summary": True},
     "719": {"display_name": "出门证", "enabled_check": True, "enabled_alert": True,
-            "slow_ms": 3000, "note": "", "in_daily_summary": True},
+            "slow_ms": 3000, "note": "", "in_daily_summary": True, "complete_node": ""},
     "720": {"display_name": "物资临时出厂凭单", "enabled_check": True, "enabled_alert": True,
-            "slow_ms": 3000, "note": "", "in_daily_summary": True},
+            "slow_ms": 3000, "note": "", "in_daily_summary": True, "complete_node": ""},
     "724": {"display_name": "内部物资出门证", "enabled_check": True, "enabled_alert": True,
-            "slow_ms": 3000, "note": "", "in_daily_summary": True},
+            "slow_ms": 3000, "note": "", "in_daily_summary": True, "complete_node": ""},
     "726": {"display_name": "物资出门线上审批(测试)", "enabled_check": True, "enabled_alert": True,
-            "slow_ms": 3000, "note": "测试流程，毕业演示专用", "in_daily_summary": True},
+            "slow_ms": 3000, "note": "测试流程，毕业演示专用", "in_daily_summary": True,
+            "complete_node": ""},
 }
 
 # 默认正文与现网文案一致（回归基线，改版前先跑 selftest 默认渲染断言）
@@ -67,7 +68,7 @@ DEFAULT_TEMPLATES = {
     "alert_ack": "【OA-Flask确认】{name} 已确认 · 操作人 {operator} · {ts}",
 }
 
-_SERVICE_FIELDS = ("display_name", "enabled_check", "enabled_alert", "slow_ms", "note", "in_daily_summary")
+_SERVICE_FIELDS = ("display_name", "enabled_check", "enabled_alert", "slow_ms", "note", "in_daily_summary", "complete_node")
 _NAME_MAX, _NOTE_MAX, _TEMPLATE_MAX, _SLOW_MAX = 30, 200, 500, 60000
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _BRACES_OK = re.compile(r"(?:[^{}]|\{[^{}]*\})*", re.S)
@@ -148,6 +149,14 @@ def _check_service(key: str, raw) -> tuple:
                 errs.append(f"services.{key}.slow_ms 需为 0~{_SLOW_MAX} 整数")
             else:
                 out[k] = v
+        elif k == "complete_node":
+            # 完成节点 = workflow_nodebase.id（逗号分隔、可多填），只认非负整数字符串；
+            # 空串 = 未配 = 归档口径。不用节点名匹配：同名节点跨流程会串、节点改名即失效，
+            # int 主键稳定，且匹配走 nodeid IN(...)，与「中文不走 SQL LIKE」约束自洽。
+            if not isinstance(v, str) or len(v) > 128:
+                errs.append(f"services.{key}.complete_node 需为 ≤128 字文本（逗号分隔的节点 ID）")
+            else:
+                out[k] = v.strip()
         else:
             if not isinstance(v, bool):
                 errs.append(f"services.{key}.{k} 需为布尔值")
@@ -357,6 +366,19 @@ def reset_section(section: str, operator: str = "", ip: str = "") -> tuple:
             return False, "写入配置失败"
     _audit("config_reset", True, section, [], "恢复默认", operator, ip)
     return True, "已恢复默认"
+
+def get_service_complete_node(tag: str) -> str:
+    """某流程在「服务目录」里配置的完成节点 ID 串（console_config.json services 分区）。
+
+    值是 `workflow_nodebase.id` 的逗号分隔串（如 "45,46"），空串=未配=按归档口径。
+    后台改后即时生效（load_config 按 mtime 失效缓存）。解析成 int 列表交给
+    db.parse_node_id_list，本函数只负责读原始配置值。
+    """
+    try:
+        c = load_config().get("services", {}).get(str(tag))
+    except Exception:
+        return ""
+    return str((c or {}).get("complete_node") or "").strip()
 
 def export_config() -> str:
     """导出为可直接下载的 JSON 文本（剔除 `_degraded` 等下划线元字段）。"""

@@ -2,9 +2,11 @@ import os
 from datetime import datetime
 
 from config import BASE_DIR
+import console_config
 from db import (
     get_db_connection,
     resolve_user_name,
+    resolve_user_names,
     resolve_org_name,
     query_flow_logs,
     query_flow_status,
@@ -29,6 +31,7 @@ MAIN_FIELD_ORDER_719 = [
     "物资出厂理由",
     "销售合同号",
     "车牌号码",
+    "指定财务审核",
     "备注",
 ]
 
@@ -72,6 +75,7 @@ def query_doc_bundle_719(requestid) -> dict:
             "物资出厂理由": text(main_row.get("wzccly")),
             "销售合同号": text(main_row.get("xshth")),
             "车牌号码": plate_no,
+            "指定财务审核": resolve_user_names(cursor, main_row.get("zdcwsh")),
             "备注": text(main_row.get("bz")),
         }
 
@@ -96,7 +100,9 @@ def query_doc_bundle_719(requestid) -> dict:
         ]
 
         flow_logs = query_flow_logs(cursor, req_id)
-        status_text, status_level = query_flow_status(cursor, req_id)
+        status_text, status_level = query_flow_status(
+            cursor, req_id, complete_node=console_config.get_service_complete_node("719"),
+        )
 
         # fields 只输出白名单里的键，避免把临时计算出的列也塞进页面
         fields = [{"k": k, "v": main_dict.get(k, "")} for k in MAIN_FIELD_ORDER_719 if k in main_dict]

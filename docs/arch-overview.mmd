@@ -1,0 +1,43 @@
+flowchart TB
+    OA["泛微 OA 归档节点<br/>(Java / Groovy)"]
+
+    subgraph 主链路["主链路 · 业务 API（不受 OPS_ENABLED 影响）"]
+        direction TB
+        APP["装配层 app.py<br/>create_app · trace_id · CORS · 统一错误<br/>/healthz /readyz /metrics"]
+        ROUTE["接入层 routes/permit_api.py<br/>限流 429 → 鉴权 401 → 取单号<br/>→ 白名单 400"]
+        SVC["业务层 services/exit_719.py 等 4 个<br/>query_doc_bundle_xxx → 结构化 dict<br/>build_h5_html_xxx → 完整 HTML"]
+        COMMON["公共层 services/common.py<br/>模板注入 · MD5 指纹 · 缓存判断<br/>原子写 · H5 签名 · 按路径锁"]
+        DB["数据层 db.py<br/>pymssql 只读 SELECT · DbError(stage, cause)"]
+        APP --> ROUTE --> SVC --> COMMON --> DB
+    end
+
+    SS[("SQL Server<br/>ecology（泛微 E9）")]
+    H5[("单页落盘<br/>data/www/spa/H5/.../{requestid}.html")]
+
+    DB --> SS
+    COMMON --> H5
+
+    subgraph 旁路["旁路 · 运维（与主链路零耦合，daemon 线程 / cron）"]
+        direction TB
+        PROBE["probe.py 探针<br/>查库 + 跑流程 → logs/health.json<br/>probe_history.jsonl"]
+        SCHED["巡检调度线程<br/>start_patrol_scheduler<br/>文件锁多 worker 去重 · 到点触发"]
+        NOTIFY["notify.py 告警状态机<br/>evaluate_alerts → send_oa_message"]
+        OPS{"OPS_ENABLED<br/>运维总闸（默认 1，置 0 一键隔离）"}
+        CONSOLE["console_admin.py 后台 6 页签<br/>大盘/服务目录/日志审计/告警/设置/安全<br/>读日志 + 探针 + 配置"]
+        PROBE --> NOTIFY --> SCHED
+        OPS -. 闸门 .-> PROBE
+        OPS -. 闸门 .-> NOTIFY
+        OPS -. 闸门 .-> SCHED
+        CONSOLE --> PROBE
+    end
+
+    OA -->|POST /api/flow-permit/build-by-req| APP
+    H5 -->|返回 url，OA 存进字段，二维码控件引用| OA
+    SCHED -->|"到点自动推送<br/>OA 消息 / Webhook"| OA
+
+    classDef main fill:#e8f0fe,stroke:#4285f4;
+    classDef ops fill:#fef3e8,stroke:#f4a340;
+    classDef store fill:#e8f5e9,stroke:#34a853;
+    class APP,ROUTE,SVC,COMMON,DB main;
+    class PROBE,NOTIFY,SCHED,CONSOLE ops;
+    class SS,H5 store;

@@ -98,7 +98,9 @@ SQLSERVER_CONFIG = {
 }
 
 # 应用版本：/healthz 响应暴露，方便核对线上到底跑哪一版（毕设答辩也能截图自证）
-# R-09：优先环境变量 APP_VERSION，其次同目录 version.json（deploy.ps1 生成），缺省 1.0.0
+# R-09：优先环境变量 APP_VERSION，其次同目录 version.json（deploy.ps1 生成），缺省 1.1.0
+# 1.1.0：完成节点 ID 化、720 上级主管、后台 security 异常请求面板（相对 1.0.0）
+APP_AUTHOR = "胡绍楠"
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 
 
@@ -124,7 +126,7 @@ def _read_git_commit(version_meta: dict | None = None) -> str:
 
 
 _VER_META = _read_version_file()
-APP_VERSION = (os.getenv("APP_VERSION") or str(_VER_META.get("version") or "") or "1.0.0").strip() or "1.0.0"
+APP_VERSION = (os.getenv("APP_VERSION") or str(_VER_META.get("version") or "") or "1.1.0").strip() or "1.1.0"
 APP_GIT_COMMIT = _read_git_commit(_VER_META)
 DEPLOY_LOG_FILE = os.path.join(LOG_DIR, "deploy.jsonl")
 
@@ -231,6 +233,9 @@ ALERT_RECOVER_THRESHOLD = max(1, _env_int("EXIT_ALERT_RECOVER_THRESHOLD", 2))
 ALERT_COOLDOWN_SECONDS = max(0, _env_int("EXIT_ALERT_COOLDOWN_SECONDS", 1800))
 # R-03：每日巡检摘要推送时刻（HH:MM，留空=不发日报）；当天首轮探针在此时刻之后才推送
 PROBE_DAILY_SUMMARY_AT = os.getenv("EXIT_PROBE_DAILY_SUMMARY_AT", "08:30").strip()
+# 运维总开关（一键隔离）：0 时探针/告警/OA推送/宿主机监控全部跳过，业务 API 不受影响；
+# 部署后若运维链路出现意外问题，置 0 即可让所有运维副作用立即失效，无需回滚代码
+OPS_ENABLED = os.getenv("EXIT_OPS_ENABLED", "1").strip() != "0"
 
 # ---- R-11：告警配置界面化（只允许读写以下白名单键；口令/数据库/HMAC 等键永不暴露）----
 ALERT_ENV_KEYS = (

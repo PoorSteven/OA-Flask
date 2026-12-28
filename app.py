@@ -127,7 +127,11 @@ def _same_origin(origin: str) -> bool:
 
 def _allowed_origin() -> str:
     """只回显白名单里主机名命中的 Origin；EXIT_CORS_REFLECT_ANY=1 时才反射任意来源。"""
-    origin = request.headers.get("Origin") or ""
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin.lower() == "null":
+        # opaque origin / webview 套壳场景浏览器把 Origin 序列化成字面量 "null"，
+        # 没有主机名可比。拦截交给 Cookie SameSite + 后台写守卫，CORS 静默不反射。
+        return ""
     if CORS_REFLECT_ANY:
         return origin or "*"
     if origin and _same_origin(origin):
@@ -369,6 +373,13 @@ if H5_HMAC_SECRET:
 if PROXY_FIX_COUNT > 0:
     from werkzeug.middleware.proxy_fix import ProxyFix
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=PROXY_FIX_COUNT, x_proto=PROXY_FIX_COUNT)
+
+# 启动每日巡检调度线程：后台设置的固定时间自动推送 OA 摘要（多 worker 下靠文件锁去重）
+try:
+    import probe as _probe_mod
+    _probe_mod.start_patrol_scheduler()
+except Exception as _e:  # noqa: BLE001 - 调度启动失败不能阻断服务启动
+    logging.getLogger(__name__).warning("启动巡检调度失败: %s", _e)
 
 if __name__ == "__main__":
     print("EXIT_OUTPUT_DIR      =", format_display_path(EXIT_OUTPUT_DIR))

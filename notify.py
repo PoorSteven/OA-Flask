@@ -254,6 +254,10 @@ def _log_send(kind: str, ok: bool, detail: str) -> None:
 
 def send_oa_message(text: str, title: str = "") -> bool:
     """发一条泛微 OA 消息。未启用=空发只记日志返回 False；任何异常都吞掉返回 False。"""
+    # 运维总开关：EXIT_OPS_ENABLED=0 时一键隔离全部 OA 推送副作用
+    if not getattr(_cfg, "OPS_ENABLED", True):
+        logger.info("[OA消息·运维隔离] EXIT_OPS_ENABLED=0，跳过发送")
+        return False
     kind = "oa"
     try:
         o = _oa()
@@ -613,7 +617,10 @@ def evaluate_alerts(result: dict) -> list:
     """一轮探针结果 → 状态机。返回本轮新产生的事件（测试断言用）。
 
     加锁串行 + 先读后写；单个服务出错不影响其它服务，整体异常只记日志不抛。
+    运维总开关 EXIT_OPS_ENABLED=0 时直接跳过，不读不写不通知。
     """
+    if not getattr(_cfg, "OPS_ENABLED", True):
+        return []
     events = []
     try:
         with _LOCK:

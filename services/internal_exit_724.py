@@ -2,6 +2,7 @@ import os
 from datetime import datetime
 
 from config import BASE_DIR
+import console_config
 from db import (
     get_db_connection,
     resolve_user_name,
@@ -56,7 +57,9 @@ def query_doc_bundle_724(requestid) -> dict:
         ]
 
         flow_logs = query_flow_logs(cursor, req_id)
-        status_text, status_level = query_flow_status(cursor, req_id)
+        status_text, status_level = query_flow_status(
+            cursor, req_id, complete_node=console_config.get_service_complete_node("724"),
+        )
 
         return {
             "requestid": str(req_id),

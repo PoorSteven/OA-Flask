@@ -178,12 +178,14 @@ def _atomic_write(file_path: str, html_str: str) -> None:
 
 
 def generate_or_read_page(req_id: str, output_dir: str, url_prefix: str, query_fn, render_fn) -> dict:
-    """核心入口：优先复用缓存页，缓存失效/过期才查库重渲染。
+    """核心入口：每次先查库比对指纹，一致才复用缓存页，不一致立即重渲染覆盖。
 
     决策顺序（改动这里务必同步 MANUAL 第 5 章）：
-      1. 文件存在且 mtime 在 CACHE_TTL_SECONDS 内 → 直接返回，**完全不查库**。
-         这样门卫扫码不受数据库可用性影响，也是"改了 OA 数据页面不刷新"的原因。
-      2. 否则查库 → 算指纹 → 渲染 → 原子写盘。
+      1. 先查库 → 算指纹。
+      2. 文件存在、mtime 在 CACHE_TTL_SECONDS 内、且旧指纹 == 新指纹 → 直接读缓存。
+      3. 否则渲染 → 原子写盘覆盖。
+    这样审批节点变化/表单修改后，下次请求立刻看到最新状态（不等 24h TTL）。
+    数据库不可用时抛 DbError；已生成的静态页仍可经 /spa/ 直接访问（不经过这里）。
     返回值里的 action 只有 read_existing 和 overwrite_and_read 两种。
     """
     os.makedirs(output_dir, exist_ok=True)
@@ -203,31 +205,33 @@ def _generate_or_read_page_locked(req_id, file_path, display_file, page_url, url
 
     file_exists = os.path.isfile(file_path)
 
-    # TTL 内直接复用：不查库。这是缓存的意义，也让门卫扫码不依赖数据库实时可用
+    # 每次都先查库：审批流转/表单修改后，缓存页必须能立刻跟上。
+    # 旧实现 TTL 内直接返回旧页（不查库），导致财务审批完扫码仍是「审批中」。
+    doc_data = query_fn(req_id)
+    new_hash = calc_doc_fingerprint(doc_data)
+    old_hash = extract_existing_fingerprint(file_path) if file_exists else ""
+
+    fresh = False
     if file_exists and CACHE_TTL_SECONDS > 0:
         try:
             fresh = (time.time() - os.path.getmtime(file_path)) < CACHE_TTL_SECONDS
         except OSError:
             fresh = False
-        if fresh:
-            existing_hash = extract_existing_fingerprint(file_path)
-            if existing_hash:
-                existing_html = read_html_file(file_path)
-                return {
-                    "code": 200,
-                    "msg": "本地单页存在且在缓存有效期内，直接读取",
-                    "action": "read_existing",
-                    "fileExists": True,
-                    "requestid": req_id,
-                    "hash": existing_hash,
-                    "file": display_file,
-                    "url": page_url,
-                    "htmlLength": len(existing_html),
-                }
 
-    doc_data = query_fn(req_id)
-    new_hash = calc_doc_fingerprint(doc_data)
-    old_hash = extract_existing_fingerprint(file_path) if file_exists else ""
+    # 指纹一致且仍在 TTL 内：数据没变，直接读文件，不重渲染不写盘
+    if file_exists and fresh and old_hash and old_hash == new_hash:
+        existing_html = read_html_file(file_path)
+        return {
+            "code": 200,
+            "msg": "单页与数据库一致，直接读取缓存",
+            "action": "read_existing",
+            "fileExists": True,
+            "requestid": req_id,
+            "hash": old_hash,
+            "file": display_file,
+            "url": page_url,
+            "htmlLength": len(existing_html),
+        }
 
     html_str = render_fn(doc_data, data_hash=new_hash)
     _atomic_write(file_path, html_str)
@@ -236,7 +240,7 @@ def _generate_or_read_page_locked(req_id, file_path, display_file, page_url, url
     if not file_exists:
         reason = "本地单页不存在，已生成新版本并读取"
     elif old_hash != new_hash:
-        reason = "指纹已变更，已覆盖旧单页并读取"
+        reason = "数据库数据已变更，已覆盖旧单页并读取"
     else:
         reason = "缓存已过期，已重新查库覆盖并读取"
     return {

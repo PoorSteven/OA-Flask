@@ -39,37 +39,237 @@ from flask import Blueprint, Response, jsonify, redirect, request
 import config as _config
 import metrics as _metrics
 from auth_admin import is_admin_allowed, is_authenticated, require_admin
-from config import APP_GIT_COMMIT, APP_VERSION
-from flows import FLOWS
+from config import APP_AUTHOR, APP_GIT_COMMIT, APP_VERSION
+from flows import FLOWS, flow_by_route
 from logger_admin import aggregate_logs_since, read_recent_logs, trim_jsonl_if_needed
 from probe import INTERVAL as PROBE_INTERVAL, get_health, load_cached, read_history
 
 console_bp = Blueprint("admin_console", __name__)
 
 
+def _allowed_write_hosts() -> set:
+    """后台 POST 允许的来源主机名集合：本次 Host + X-Forwarded-Host + EXIT_PUBLIC_BASE_URL。
+
+    只看主机名不看 scheme/端口：同一台机器可能以 IP、域名、http/https 多种写法访问；
+    反代把 Host 改写成 127.0.0.1:5000 时（Origin=对外地址），也能按对外地址放行。
+    """
+    hosts = {(_urlsplit(request.host_url).hostname or "").lower()}
+    pub = _urlsplit(getattr(_config, "PUBLIC_BASE_URL", "") or "")
+    if pub.hostname:
+        hosts.add(pub.hostname.lower())
+    xfh = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    if xfh:
+        h = _urlsplit("//" + xfh).hostname
+        if h:
+            hosts.add(h.lower())
+    hosts.discard("")
+    return hosts
+
+
 @console_bp.before_request
 def _reject_cross_site_write():
     """R-02.5：所有后台写操作（POST）做同源校验，跨站 Origin/Referer 直接 403。
 
-    Cookie 已设 SameSite=Lax，这里补一层显式校验：浏览器带 Origin/Referer 且主机名
-    与本次请求自身不一致即拒；两者都没有（curl/老客户端）时按原有约定放行。
+    判定顺序：
+      1. 浏览器发了 Sec-Fetch-Site（Fetch Metadata，页面 JS 不可伪造）：
+         cross-site 直接拒，其余（same-origin / same-site / none）放行。
+         反代改写 Host 导致 Origin 与 Host 不一致时，这一条能救回来。
+      2. 没发 Sec-Fetch-Site（旧浏览器 / curl）：退回比对 Origin/Referer 主机名，
+         受信集合 = 本次 Host + X-Forwarded-Host + EXIT_PUBLIC_BASE_URL。
+         两者都没有（脚本客户端）按原约定放行。
     """
     if request.method != "POST":
         return None
-    src = request.headers.get("Origin") or request.headers.get("Referer") or ""
-    if src and _urlsplit(src).hostname != _urlsplit(request.host_url).hostname:
-        return Response("跨站请求被拒绝", status=403, mimetype="text/plain")
+    sfs = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    src = (request.headers.get("Origin") or "").strip()
+    if not src or src.lower() == "null":
+        # 浏览器在 Referrer-Policy: no-referrer / 部分反代改写场景会把 Origin 序列化成字面量 "null"
+        src = (request.headers.get("Referer") or "").strip()
+    if sfs:
+        if sfs != "cross-site":
+            return None
+        # cross-site 但来源是 null/空：浏览器已明确跨站，仍拒
+        return _reject_write(src, sfs)
+    # 无 Sec-Fetch-Site（旧浏览器 / 某些代理剥离了 Fetch Metadata）
+    if src and src.lower() != "null":
+        if (_urlsplit(src).hostname or "").lower() not in _allowed_write_hosts():
+            return _reject_write(src, "")
+    # src 为空或 "null"：没有主机信息可比，放行 —— 跨站 POST 的 Cookie 已被 SameSite=Lax 拦下，
+    # 写路由自身还有登录守卫，拿不到后台会话照样 302。
     return None
+
+
+def _reject_write(src: str, sfs: str):
+    import logging
+    logging.getLogger(__name__).warning(
+        "后台 POST 跨站拒绝 src=%s host=%s xfh=%s sfs=%s allowed=%s",
+        src, request.host_url, request.headers.get("X-Forwarded-Host") or "",
+        sfs or "-", sorted(_allowed_write_hosts()),
+    )
+    return Response(
+        "跨站请求被拒绝\n来源(Origin/Referer)=" + (src or "-")
+        + "\n本次Host=" + request.host_url
+        + "\n允许的主机=" + ", ".join(sorted(_allowed_write_hosts())),
+        status=403, mimetype="text/plain",
+    )
 
 _MODULE_START_TS = time.time()
 _WINDOW_HOURS = 24
-TABS = ("dash", "services", "logs", "alerts", "settings")
+TABS = ("dash", "services", "logs", "alerts", "settings", "security")
 
 # 错误码 → 人话（只用于大盘错误分布图例；未收录的显示"异常"）
 _ERROR_LABEL = {
     400: "参数不合法", 401: "鉴权失败", 404: "单据不存在",
     413: "请求过大", 429: "触发限流", 500: "渲染异常", 503: "数据库不可用",
 }
+
+# ── 异常请求（gunicorn Invalid request 解析） ──────────────────────────────
+# gunicorn error log 位置：线上 gunicorn_conf.py 的 errorlog 指向 /www/wwwlogs/python/OA-Flask/gunicorn_error.log；
+# start.sh / reload.sh 自起时写 $APP_DIR/logs/gunicorn_error.log。按「环境变量 → 线上路径 → 仓库 logs/」解析。
+_GUNICORN_ERROR_LOG_BAOTA = "/www/wwwlogs/python/OA-Flask/gunicorn_error.log"
+
+
+def _security_log_file() -> str:
+    env = (os.getenv("EXIT_GUNICORN_ERROR_LOG") or "").strip()
+    if env:
+        return env
+    for p in (_GUNICORN_ERROR_LOG_BAOTA, os.path.join(_config.LOG_DIR, "gunicorn_error.log")):
+        if os.path.isfile(p):
+            return p
+    return _GUNICORN_ERROR_LOG_BAOTA
+
+
+_SECURITY_LOG_FILE = _security_log_file()
+
+# 类型标签（按请求内容特征判断，用于聚合展示）
+_SEC_TYPE_RULES: list[tuple[str, str, str]] = [
+    # (label, 匹配正则片段, 描述)
+    ("RDP 探测",  r"mstshash|\\x03\\x00",           "远程桌面暴力破解器把 5000 当 RDP 端口打"),
+    ("SSH 探测",  r"SSH-2\.0",                     "扫描器把 5000 当 22 端口探测"),
+    ("HTTP/2 探测", r"PRI \* HTTP/2",               "探测服务器是否支持 HTTP/2（gunicorn 是 h1，必失败）"),
+    ("畸形 LF",   r"bare LF",                      "Nmap/目录爆破器发送单字节 LF 探测"),
+    ("空请求",    r"Invalid HTTP request line: ''",  "半开连接或扫描器空包"),
+]
+
+# IP 段前缀 → 归属注释（离线判断，不引新依赖；无法命中时标"未知/海外 VPS"）
+_IP_HINTS: list[tuple[str, str]] = [
+    # 常见云 VPS 段（海外）
+    ("80.66.",   "AWS 欧洲 VPS"),
+    ("80.248.",  "AWS 欧洲 VPS"),
+    ("68.183.",  "OVH 欧洲"),
+    ("159.89.",  "OVH 欧洲"),
+    ("152.32.",  "Obyte VPS"),
+    ("160.119.", "OVH 欧洲"),
+    ("164.52.",  "OVH 欧洲"),
+    ("66.132.",  "OVH 欧洲"),
+    ("45.156.",  "Hetzner 德国"),
+    ("101.36.",  "腾讯云 中国"),
+    ("47.95.",   "阿里云 中国"),
+    ("47.96.",   "阿里云 中国"),
+    ("147.185.", "OVH 美国"),
+    ("193.32.",  "OVH 美国"),
+    ("178.159.", "DigitalOcean"),
+    ("34.229.",  "AWS 美国 VPS"),
+    ("5.189.",   "Hetzner 德国"),
+    ("5.79.",    "Hetzner 德国"),
+]
+
+def _ip_hint(ip: str) -> str:
+    for prefix, hint in _IP_HINTS:
+        if ip.startswith(prefix):
+            return hint
+    return "未知来源（疑似海外 VPS/僵尸网络）"
+
+
+def _classify_sec_request(raw: str) -> str:
+    """把 gunicorn Invalid request 的 raw 内容分类为类型标签。"""
+    for label, pat, _ in _SEC_TYPE_RULES:
+        if re.search(pat, raw):
+            return label
+    return "其它"
+
+
+_SEC_RE = re.compile(
+    r"^\[?(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+\+?(\d{4})\]?\s*"
+    r"\[(\d+)\]\s+\[WARNING\]\s+Invalid request from ip=(\d+\.\d+\.\d+\.\d+):\s*"
+    r"Invalid HTTP request line:\s+'(.*)'\s*$",
+    re.MULTILINE,
+)
+
+
+def parse_security_events(limit: int = 200, days: int = 7) -> dict:
+    """解析 gunicorn_error.log 里的 Invalid request 行。
+
+    返回：
+      events:  新→旧排列的明细（最多 limit 条）
+      by_ip:   {ip: {count, first, last, hint}}
+      by_type: {label: count}
+      total:   时间窗口内总条数
+      window:  解析的日期窗口说明
+    文件不存在/无权限/格式不符 → 各字段为空，不抛异常。
+    """
+    import datetime as _dt
+    cutoff = (_dt.datetime.now() - _dt.timedelta(days=days))
+
+    events: list[dict] = []
+    total_in_window = 0
+    log_path = _SECURITY_LOG_FILE
+
+    if not os.path.isfile(log_path):
+        return {"events": [], "by_ip": {}, "by_type": {}, "total": 0,
+                "window": f"近{days}天", "log_missing": True}
+
+    try:
+        # 文件通常不大（几 MB 以内），直接读全部；过大时只取末尾 5MB
+        size = os.path.getsize(log_path)
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            if size > 5 * 1024 * 1024:
+                f.seek(size - 5 * 1024 * 1024)
+                f.readline()  # 丢弃不完整首行
+            raw = f.read()
+    except Exception:
+        return {"events": [], "by_ip": {}, "by_type": {}, "total": 0,
+                "window": f"近{days}天", "log_missing": True}
+
+    by_ip: dict[str, dict] = {}
+    by_type: dict[str, int] = {}
+
+    for m in _SEC_RE.finditer(raw):
+        ts_str, _, pid, ip, content = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        try:
+            ts = _dt.datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        if ts < cutoff:
+            continue
+        total_in_window += 1
+        label = _classify_sec_request(content)
+        by_type[label] = by_type.get(label, 0) + 1
+        e = by_ip.setdefault(ip, {"count": 0, "first": ts_str, "last": ts_str, "hint": _ip_hint(ip)})
+        e["count"] += 1
+        e["first"] = min(e["first"], ts_str)
+        e["last"]  = max(e["last"],  ts_str)
+        events.append({
+            "ts": ts_str,
+            "ip": ip,
+            "hint": e["hint"],
+            "type": label,
+            "content": content[:120],  # 截断超长内容
+        })
+
+    events.reverse()  # 新→旧
+    top_events = events[:limit]
+    top_ips = sorted(by_ip.items(), key=lambda x: x[1]["count"], reverse=True)[:10]
+
+    return {
+        "events": top_events,
+        "by_ip": {k: v for k, v in top_ips},
+        "by_type": by_type,
+        "total": total_in_window,
+        "window": f"近{days}天",
+        "log_missing": False,
+    }
+
 
 
 OPS_LOG_FILE = os.path.join(_config.LOG_DIR, "admin_ops.jsonl")
@@ -885,7 +1085,7 @@ def _system_card_html(data: dict) -> str:
 
 # ============================ 页面渲染（统一外壳） ============================
 
-_TAB_LABEL = {"dash": "大盘", "services": "服务目录", "logs": "日志审计", "alerts": "告警", "settings": "系统设置"}
+_TAB_LABEL = {"dash": "大盘", "services": "服务目录", "logs": "日志审计", "alerts": "告警", "settings": "系统设置", "security": "异常请求"}
 
 # 大盘服务卡排序权重：出问题的排前面，让运维第一眼看到异常。同级按 flows 注册顺序。
 _SVC_STATE_RANK = {"bad": 0, "slow": 1, "none": 2, "ok": 3}
@@ -1151,6 +1351,7 @@ _NAV_ICONS = {
     "logs": '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2h5l3 3v9H4z"/><path d="M7 7h4M7 10h4"/></svg>',
     "alerts": '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l6 11H2z"/><path d="M8 6v3M8 11.3v.4"/></svg>',
     "settings": '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/></svg>',
+    "security": '<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5L2.5 4v4c0 3.5 2.5 6 5.5 7 3-1 5.5-3.5 5.5-7V4z"/></svg>',
 }
 
 
@@ -1202,7 +1403,7 @@ def _shell_html(active: str, body: str, script: str = "") -> str:
     </header>
     <main class="wrap">
       {body}
-      <div class="foot"><span>v{escape(APP_VERSION)} · commit <code>{escape(APP_GIT_COMMIT)}</code></span><span>{escape(_foot_deploy_text())}</span></div>
+      <div class="foot"><span>v{escape(APP_VERSION)} · commit <code>{escape(APP_GIT_COMMIT)}</code></span><span>By：{escape(APP_AUTHOR)} 制作 · {escape(_foot_deploy_text())}</span></div>
     </main>
   </div>
 </div>
@@ -1229,7 +1430,7 @@ def render_login_page(next_path: str, msg: str = "", msg_kind: str = "err") -> s
       <li>探针每轮自动巡检，异常经 OA 消息通道通知</li>
       <li>所有写操作留审计，口令不落页面</li>
     </ul>
-    <div class="hero-foot">v{escape(APP_VERSION)} · 内网运维专用</div>
+    <div class="hero-foot">v{escape(APP_VERSION)} · By：{escape(APP_AUTHOR)} 制作 · 内网运维专用</div>
   </section>
   <section class="login-panel">
     <div class="login-card">
@@ -1553,8 +1754,19 @@ _SVC_STATE_LABEL = {"ok": '<span class="ok">正常</span>', "slow": '<span class
 def _render_services(data: dict, try_res: dict | None = None, msg: str = "", msg_kind: str = "ok") -> str:
     """P1-1 服务目录：每个注册流程一块「配置 + 运行状态」，保存复用 /admin/alerts/patrol/services。"""
     import console_config as _cc
+    from db import get_db_connection, query_flow_node_options
 
     cfg_svcs = (_cc.load_config().get("services") or {})
+    # 一次性拉取各流程可选节点（id → 名称），渲染时给操作员看对照；查不到/无权限给空列表降级
+    node_opts = {}
+    try:
+        _conn = get_db_connection()
+        _cur = _conn.cursor(as_dict=True)
+        for _f in FLOWS:
+            node_opts[_f.tag] = query_flow_node_options(_cur, _f.table)
+        _conn.close()
+    except Exception:
+        node_opts = {}
     msg_html = f'<div class="msg {escape(msg_kind)}">{escape(msg)}</div>' if msg else ""
     cards = []
     for s in data["services"]:
@@ -1566,6 +1778,19 @@ def _render_services(data: dict, try_res: dict | None = None, msg: str = "", msg
         rate = st.get("success_rate")
         rate_txt = f"{rate}%" if rate is not None else "—"
         _us = s.get("cache_usage") or {}
+        cn_val = str(c.get("complete_node") or "")
+        cn_names = ""
+        opts = node_opts.get(key) or []
+        if cn_val:
+            _known = {str(i): nm for i, nm in opts}
+            _parts = []
+            for _tok in re.split(r"[,，;；\s]+", cn_val.strip()):
+                if not _tok:
+                    continue
+                _parts.append(f"{_tok}（{_known.get(_tok, '未知节点')}）" if _tok in _known
+                              else f"{_tok}（⚠ 未在可选节点中找到）")
+            cn_names = "；".join(_parts)
+        opts_html = "、".join(f"<b>{i}</b>＝{escape(nm)}" for i, nm in opts) if opts else "（未查到该流程节点，请核对 workflow_base/workflow_nodebase 权限）"
         cards.append(f"""
 <div class="card">
   <h3>{escape(name)} <span class="legend">#{escape(key)} · {escape(s['name'])}</span>
@@ -1588,6 +1813,10 @@ def _render_services(data: dict, try_res: dict | None = None, msg: str = "", msg
     <label class="chk" for="ec_{escape(key)}"><input type="checkbox" id="ec_{escape(key)}" name="enabled_check" value="1"{' checked' if c.get('enabled_check', True) else ''} /> 参与巡检（enabled_check）</label>
     <label class="chk" for="ea_{escape(key)}"><input type="checkbox" id="ea_{escape(key)}" name="enabled_alert" value="1"{' checked' if c.get('enabled_alert', True) else ''} /> 参与告警（enabled_alert）</label>
     <label class="chk" for="ds_{escape(key)}"><input type="checkbox" id="ds_{escape(key)}" name="in_daily_summary" value="1"{' checked' if c.get('in_daily_summary', True) else ''} /> 计入每日摘要（in_daily_summary）</label>
+    <div class="full"><label for="cn_{escape(key)}">完成节点（complete_node，该节点审批通过即显示「已审批」，留空=按归档口径）
+      <span class="hint" style="display:block">只填节点 ID（workflow_nodebase.id），逗号分隔可填多个。本流程可选节点：{opts_html}
+      {f'｜当前配置：{cn_names}' if cn_names else ''}</span></label>
+      <input type="text" id="cn_{escape(key)}" name="complete_node" value="{escape(cn_val)}" placeholder="示例：45,46" maxlength="128" /></div>
     <div class="full"><button type="submit">保存 {escape(name)} 配置</button></div>
   </form>
 </div>""")
@@ -1605,6 +1834,23 @@ _LOG_LIMIT_MAX = 500
 _LOG_EXPORT_MAX = 5000
 _LOG_CSV_COLS = ("timestamp", "client_ip", "path", "requestid", "action", "status_code",
                  "duration_ms", "msg", "error_stage", "error_detail", "trace_id")
+
+
+def _log_page_url(row: dict) -> str:
+    """日志行 → 单页 H5 路径（/spa/H5/xxx/单号.html，配了密钥会自动带 e=/s=）。
+
+    仅成功的 build 日志才有对应单页；失败行（单号非法/单据不存在/库异常）返回空串。
+    单号只放纯数字，避免把异常的 requestid 拼进 URL 变成链接注入。
+    """
+    rid = str(row.get("requestid") or "").strip()
+    flow = flow_by_route(str(row.get("path") or ""))
+    if not flow or not rid.isdigit() or not (0 < len(rid) <= 18):
+        return ""
+    if str(row.get("action") or "") not in ("read_existing", "overwrite_and_read"):
+        return ""
+    from services.common import make_page_url
+
+    return make_page_url(flow.url_prefix, rid)
 
 
 def _log_query(req_q: str, path_q: str, action_q: str, limit: int, page: int, export: bool = False) -> str:
@@ -1636,9 +1882,11 @@ def _logs_csv(rows: list) -> Response:
     """当前筛选结果导出 CSV（带 BOM，Excel 直开中文不乱码）。"""
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(("时间", "来源IP", "接口", "请求ID", "动作", "状态码", "耗时(ms)", "说明", "错误阶段", "错误详情", "trace_id"))
+    w.writerow(("时间", "来源IP", "接口", "请求ID", "单页地址", "动作", "状态码", "耗时(ms)", "说明", "错误阶段", "错误详情", "trace_id"))
     for r in rows:
-        w.writerow([_csv_safe(r.get(c)) for c in _LOG_CSV_COLS])
+        vals = [_csv_safe(r.get(c)) for c in _LOG_CSV_COLS]
+        vals.insert(4, _csv_safe(_log_page_url(r)))
+        w.writerow(vals)
     fn = f"logs_{time.strftime('%Y%m%d_%H%M%S')}.csv"
     return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{fn}"'})
@@ -1719,11 +1967,20 @@ def _render_logs(data: dict, args) -> str:
         stage_html = f" <small class='bad'>[{escape(str(r.get('error_stage')))}]</small>" if r.get("error_stage") else ""
         tid = str(r.get("trace_id") or "").strip()
         tid_html = f"<br><code>{escape(tid)}</code>" if tid else ""
+        page_url = _log_page_url(r)
+        url_html = ""
+        if page_url:
+            # 链接用站内相对路径（同源 /spa 直接能开），文字只显示 path，签名参数放 title
+            _pu = _urlsplit(page_url)
+            _rel = _pu.path + (("?" + _pu.query) if _pu.query else "")
+            _short = _pu.path
+            url_html = (f"<br><a href='{escape(_rel)}' target='_blank' rel='noopener' "
+                        f"title='{escape(page_url)}'><small>{escape(_short)}</small></a>")
         rows_html.append(
             f"<tr><td>{escape(str(r.get('timestamp') or ''))}{tid_html}</td>"
             f"<td>{escape(str(r.get('client_ip') or ''))}</td>"
             f"<td>{escape(str(r.get('path') or ''))}</td>"
-            f"<td><b>{escape(str(r.get('requestid') or '—'))}</b></td>"
+            f"<td><b>{escape(str(r.get('requestid') or '—'))}</b>{url_html}</td>"
             f"<td><span class='tag {badge_cls}'>{escape(str(r.get('action') or sc))} ({sc})</span></td>"
             f"<td>{escape(str(r.get('duration_ms') or 0))} ms</td>"
             f"<td>{escape(str(r.get('msg') or ''))}{stage_html}{err_html}</td></tr>"
@@ -2696,6 +2953,115 @@ def _render_alerts(msg: str = "", msg_kind: str = "err") -> str:
     return _shell_html("alerts", body)
 
 
+def _render_security() -> str:
+    """异常请求面板：解析 gunicorn Invalid request，按 IP 聚合 + 类型分类 + 明细列表。"""
+    try:
+        days = int(request.args.get("days") or 7)
+    except (TypeError, ValueError):
+        days = 7
+    days = max(1, min(days, 30))
+
+    data = parse_security_events(limit=50, days=days)
+    evts = data["events"]
+    by_ip = data["by_ip"]
+    by_type = data["by_type"]
+    total = data["total"]
+    log_missing = data.get("log_missing", False)
+
+    # ── 类型统计卡片 ──
+    type_cards = []
+    for label in ["RDP 探测", "SSH 探测", "HTTP/2 探测", "畸形 LF", "空请求", "其它"]:
+        n = by_type.get(label, 0)
+        desc = next((d for _, _, d in _SEC_TYPE_RULES if _ == label), "未识别类型")
+        cls = "bad" if n > 0 else "gray"
+        type_cards.append(
+            f'<div class="card"><div class="hd"><h3>{label}</h3>'
+            f'<span class="legend" style="color:var(--{cls})">{n} 次</span></div>'
+            f'<div class="body"><p class="hint" style="margin:0">{escape(desc)}</p></div></div>'
+        )
+    type_row = '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px">' + "".join(type_cards) + "</div>"
+
+    # ── Top IP 排行 ──
+    ip_rows = []
+    for ip, info in by_ip.items():
+        ip_rows.append(
+            f"<tr>"
+            f"<td><code>{escape(ip)}</code></td>"
+            f"<td><span class=\"legend\">{escape(info.get('hint') or '未知')}</span></td>"
+            f"<td><b>{info['count']}</b></td>"
+            f"<td class=\"mono\" style=\"font-size:12px\">{escape(info['first'])}</td>"
+            f"<td class=\"mono\" style=\"font-size:12px\">{escape(info['last'])}</td>"
+            f"</tr>"
+        )
+    if ip_rows:
+        ip_table = f"""
+<div class="card"><div class="hd"><h3>近{days}天异常 IP 排行（Top {len(ip_rows)}）</h3>
+  <span class="legend">共 {total} 条异常请求</span></div>
+  <div class="tbl-wrap" style="margin-top:0"><table>
+    <thead><tr><th>IP</th><th>归属判断</th><th>次数</th><th>首次出现</th><th>末次出现</th></tr></thead>
+    <tbody>{''.join(ip_rows)}</tbody>
+  </table></div></div>"""
+    else:
+        ip_table = f'<div class="card"><div class="body"><p class="hint">近{days}天内无异常请求记录' + ('（日志文件不存在）' if log_missing else '') + '</p></div></div>'
+
+    # ── 明细列表 ──
+    det_rows = []
+    for e in evts:
+        type_badge = {"RDP 探测": "bad", "SSH 探测": "bad", "HTTP/2 探测": "warn", "畸形 LF": "warn", "空请求": "gray"}.get(e["type"], "gray")
+        det_rows.append(
+            f"<tr>"
+            f"<td class=\"mono\" style=\"font-size:12px;white-space:nowrap\">{escape(e['ts'])}</td>"
+            f"<td><code>{escape(e['ip'])}</code><br/><span class=\"legend\" style=\"font-size:11px\">{escape(e.get('hint') or '')}</span></td>"
+            f"<td><span class=\"badge\" style=\"background:var(--{type_badge}-soft);color:var(--{type_badge});border:1px solid var(--{type_badge}-border);padding:1px 6px;border-radius:4px;font-size:12px\">{escape(e['type'])}</span></td>"
+            f"<td class=\"mono\" style=\"font-size:11px;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\" title=\"{escape(e['content'])}\">{escape(e['content'])}</td>"
+            f"</tr>"
+        )
+    det_table = ""
+    if det_rows:
+        det_table = f"""
+<div class="card"><div class="hd"><h3>最近异常请求明细（新→旧，最多 50 条）</h3></div>
+  <div class="tbl-wrap" style="margin-top:0"><table>
+    <thead><tr><th>时间</th><th>来源 IP</th><th>类型</th><th>请求内容片段</th></tr></thead>
+    <tbody>{''.join(det_rows)}</tbody>
+  </table></div></div>"""
+
+    # ── 安全分析说明 ──
+    analysis = """
+<div class="card" style="border-left:3px solid var(--warn)"><div class="hd"><h3>安全分析与处置建议</h3></div>
+<div class="body">
+<p style="margin:0 0 8px"><b>这些是什么？</b> 来自公网的畸形 HTTP 请求，被 gunicorn 以 400 拒绝后写入 error log。全部是外部扫描器/僵尸网络的噪声，不是业务流量，不影响服务功能。</p>
+<table style="width:100%;font-size:13px;border-collapse:collapse;margin:8px 0">
+<tr style="border-bottom:1px solid var(--line-soft)"><td style="padding:4px 8px;width:110px"><b>RDP 探测</b></td><td style="padding:4px 8px">远程桌面暴力破解器把 5000 误认为 RDP（默认 3389）端口，探测不通后继续扫描其它 IP。</td></tr>
+<tr style="border-bottom:1px solid var(--line-soft)"><td style="padding:4px 8px"><b>SSH 探测</b></td><td style="padding:4px 8px">扫描器把 5000 当作 SSH（默认 22）端口，发送 SSH 版本字符串。</td></tr>
+<tr style="border-bottom:1px solid var(--line-soft)"><td style="padding:4px 8px"><b>HTTP/2 探测</b></td><td style="padding:4px 8px">探测是否支持 HTTP/2。gunicorn 是 h1，必报 Invalid。通常来自 CDN 或安全扫描器。</td></tr>
+<tr style="border-bottom:1px solid var(--line-soft)"><td style="padding:4px 8px"><b>畸形 LF / 空包</b></td><td style="padding:4px 8px">Nmap 或目录爆破器发送单字节 LF / 空包，是典型僵尸网络扫描行为。</td></tr>
+</table>
+<p style="margin:8px 0 4px"><b>处置建议</b></p>
+<ul style="margin:4px 0 0 18px;padding:0;font-size:13px;line-height:1.8">
+<li><b>短期</b>：同一 IP &gt; 5 次/天 → 在云防火墙/安全组封禁。</li>
+<li><b>中期</b>：nginx 反代层只放行内网 IP 直连 5000，公网走 80/443 → nginx 反代。</li>
+<li><b>长期</b>：云控制台对 5000 端口设「拒绝公网」规则，仅允许 VPN 或内网网段访问。</li>
+</ul>
+</div></div>"""
+
+    days_opts = "".join(
+        f'<a class="mini{" on" if d == days else ""}" href="/admin/login?tab=security&days={d}">{d} 天</a>'
+        for d in (1, 7, 14, 30)
+    )
+
+    body = f"""
+<div class="page">
+<h2>异常请求监控 <span class="legend">数据源：{escape(_SECURITY_LOG_FILE)} · 近{days}天 · 共 {total} 条</span></h2>
+<div class="subtabs" style="margin-bottom:16px">{days_opts}</div>
+{type_row}
+{ip_table}
+{det_table}
+{analysis}
+<p class="hint" style="margin-top:8px">日志路径：<code>{escape(_SECURITY_LOG_FILE)}</code>。若显示「日志文件不存在」，请确认 gunicorn <code>--error-logfile</code> 参数指向该路径。</p>
+</div>"""
+    return _shell_html("security", body)
+
+
 def _render_login_or_shell(data: dict) -> str:
     tab = (request.args.get("tab") or "dash").strip().lower()
     if tab not in TABS:
@@ -2719,6 +3085,8 @@ def _render_login_or_shell(data: dict) -> str:
         if sub == "templates":
             return _render_templates(msg, kind)
         return _render_alerts()
+    if tab == "security":
+        return _render_security()
     try:
         ops_limit = int(request.args.get("ops_limit") or 20)
     except (TypeError, ValueError):
@@ -2902,6 +3270,7 @@ def _svc_form_data(form) -> dict:
         "slow_ms": slow,
         "note": str(form.get("note") or ""),
         "in_daily_summary": form.get("in_daily_summary") in ("1", "on", "true", "yes"),
+        "complete_node": str(form.get("complete_node") or "").strip(),
     }
 
 

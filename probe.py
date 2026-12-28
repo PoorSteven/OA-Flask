@@ -17,8 +17,10 @@ import argparse
 import json
 import logging
 import os
+import sys
+import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import console_config as _ccfg
 from config import BASE_DIR, SQLSERVER_CONFIG
@@ -36,6 +38,8 @@ MAX_HISTORY_LINES = 2000
 INTERVAL = int(os.getenv("EXIT_PROBE_INTERVAL_SECONDS") or 3600)
 # 单个探针的最长容忍耗时，超过仍算成功但会标黄提示慢
 SLOW_MS = 3000
+# 调度循环空闲/轮询间隔（秒）：无配置时按此间隔空转，避免忙等
+_SCHED_POLL_SECONDS = 60
 
 # 流程清单（含表名/查询函数）统一从 flows 注册表来：新增流程只改 flows.py 一行。
 # 兼容导出：外部若有 `from probe import FLOWS` 取 ((tag,name,table,fn),...) 4 元组，保留同形态。
@@ -210,18 +214,21 @@ def run_checks() -> dict:
         _evaluate_host_alerts(sample)
     except Exception:
         logger.exception("宿主机指标采集/告警失败（忽略）")
-    # R-02 告警状态机：落盘后再推进（告警发不出去/状态文件写失败都不能影响探针本身）
-    try:
-        from notify import evaluate_alerts
+    # R-02 告警状态机 + R-03 每日巡检摘要 + R-15 宿主机指标：全部归在"运维副作用"，
+    # 总开关 EXIT_OPS_ENABLED=0 时一键跳过；各步异常都被吞，绝不阻断探针主结果落盘
+    if getattr(_ccfg, "OPS_ENABLED", True):
+        try:
+            from notify import evaluate_alerts
 
-        evaluate_alerts(data)
-    except Exception:
-        logger.exception("告警评估失败（忽略，探针结果已落盘）")
-    # R-03：每日巡检摘要（去重 + 发送失败都不影响探针）
-    try:
-        _maybe_daily_summary(data)
-    except Exception:
-        logger.exception("每日巡检摘要失败（忽略）")
+            evaluate_alerts(data)
+        except Exception:
+            logger.exception("告警评估失败（忽略，探针结果已落盘）")
+        try:
+            _maybe_daily_summary(data)
+        except Exception:
+            logger.exception("每日巡检摘要失败（忽略）")
+    else:
+        logger.info("EXIT_OPS_ENABLED=0：跳过告警评估与每日巡检摘要（运维链路隔离）")
     return data
 
 def _evaluate_host_alerts(sample: dict) -> None:
@@ -229,6 +236,8 @@ def _evaluate_host_alerts(sample: dict) -> None:
     或 bad（>=80% / 磁盘剩余<10%）即视为失败，以服务名 server 复用现有告警状态机
     （同一阈值失败次数、冷却期、恢复阈值）。
     """
+    if not getattr(_ccfg, "OPS_ENABLED", True):
+        return
     if not (sample or {}).get("host_alert_enabled"):
         return
     lv = (sample or {}).get("levels") or {}
@@ -369,6 +378,35 @@ def _patrol_times() -> list:
     return sorted(set(out))
 
 
+def _daily_summary_slot() -> "str | None":
+    """当前该发的巡检时间点标签（"HH:MM"）；未到点 / 无配置 / 今天已发过返回 None。
+
+    供后台自动调度（以及 _maybe_daily_summary 之前）判断"到了点但还没发"：
+    只有当天已过最后一个巡检时间点且该 日期@时间点尚未发送时才返回该时间点，
+    这样调度循环就不会每分钟都空跑 run_checks。
+    """
+    from notify import load_state
+
+    now = datetime.now()
+    times = _patrol_times()
+    due = [t for t in times if (now.hour, now.minute) >= (t[0], t[1])]
+    if not due:
+        return None
+    slot = due[-1][2]
+    today = now.strftime("%Y-%m-%d")
+    key = f"{today}@{slot}"
+    try:
+        state = load_state()
+    except Exception:
+        return slot
+    if state.get("last_daily_summary_date") == today:
+        if not state.get("last_daily_summary_slot"):
+            return None          # 旧版只记日期：视为当天已发
+        if state.get("last_daily_summary_slot") == key:
+            return None
+    return slot
+
+
 def _maybe_daily_summary(data: dict) -> bool:
     """跨过当天最近一个巡检时间点后发一条摘要；去重键 日期@时间点，一天每个时间点最多一条。"""
     times = _patrol_times()
@@ -482,3 +520,103 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+_SCHEDULER_RUNNING = False
+
+class _ProcFileLock:
+    """Process-level mutex (cross-process): only one holder at a time per path."""
+    def __init__(self, path=None):
+        import os
+        self.path = path or os.path.join(BASE_DIR, "logs", ".probe_sched.lock")
+        self._fd = None
+    def acquire(self):
+        """Non-blocking acquire."""
+        if sys.platform.startswith("win"):
+            import msvcrt
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                os.close(fd)
+                return False
+            self._fd = fd
+            return True
+        import fcntl
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self._fd = fd
+        return True
+    def release(self):
+        if self._fd is None:
+            return
+        try:
+            if sys.platform.startswith("win"):
+                import msvcrt
+                msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+        finally:
+            try:
+                os.close(self._fd)
+            finally:
+                self._fd = None
+
+def _next_patrol_wait():
+    """seconds until next patrol time, None if not configured."""
+    from datetime import time as _dtime
+    times = _patrol_times()
+    if not times:
+        return None
+    now = datetime.now()
+    for hh, mm, _label in times:
+        target = datetime.combine(now.date(), _dtime(hh, mm))
+        if target > now:
+            return max(0.0, (target - now).total_seconds())
+    base = datetime.combine(now.date(), _dtime(0, 0)) + timedelta(days=1)
+    hh, mm = times[0][0], times[0][1]
+    target = base.replace(hour=hh, minute=mm)
+    return max(0.0, (target - now).total_seconds())
+
+def _patrol_loop():
+    while True:
+        try:
+            slot = _daily_summary_slot()
+            if slot is not None:
+                lock = _ProcFileLock()
+                if lock.acquire():
+                    try:
+                        if _daily_summary_slot() is not None:
+                            try:
+                                run_checks()
+                            except Exception:
+                                logger.exception("Patrol scheduler trigger run_checks failed")
+                    finally:
+                        lock.release()
+            wait = _next_patrol_wait()
+            if wait is None:
+                time.sleep(_SCHED_POLL_SECONDS)
+            else:
+                time.sleep(min(wait, _SCHED_POLL_SECONDS))
+        except Exception:
+            logger.exception("Patrol scheduler loop error, retrying in %ds", _SCHED_POLL_SECONDS)
+            time.sleep(_SCHED_POLL_SECONDS)
+
+def start_patrol_scheduler():
+    global _SCHEDULER_RUNNING
+    # 运维总开关：EXIT_OPS_ENABLED=0 时一键隔离全部运维副作用（含调度线程）
+    if not getattr(_ccfg, "OPS_ENABLED", True):
+        logger.info("EXIT_OPS_ENABLED=0：巡检调度线程未启动（运维链路隔离）")
+        return False
+    if str(os.getenv("EXIT_PATROL_SCHEDULER", "1")) == "0":
+        return False
+    if _SCHEDULER_RUNNING:
+        return False
+    _SCHEDULER_RUNNING = True
+    t = threading.Thread(target=_patrol_loop, name="probe-patrol-scheduler", daemon=True)
+    t.start()
+    return True

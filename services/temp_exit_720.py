@@ -2,6 +2,7 @@ import os
 from datetime import datetime
 
 from config import BASE_DIR
+import console_config
 from db import (
     get_db_connection,
     resolve_user_name,
@@ -60,7 +61,9 @@ def query_doc_bundle_720(requestid) -> dict:
         ]
 
         flow_logs = query_flow_logs(cursor, req_id)
-        status_text, status_level = query_flow_status(cursor, req_id)
+        status_text, status_level = query_flow_status(
+            cursor, req_id, complete_node=console_config.get_service_complete_node("720"),
+        )
 
         # sffhcq 单选（0=是 / 1=否）。选"否"时 OA 侧不再要求填返厂时间，
         # 但历史值可能残留在库里，这里统一抹掉，避免门卫看到作废的时间。
@@ -81,6 +84,7 @@ def query_doc_bundle_720(requestid) -> dict:
             "sqdw": resolve_org_name(cursor, main_row.get("sqdw"), "company"),
             "sqbm": resolve_org_name(cursor, main_row.get("sqbm"), "dept"),
             "sqr": resolve_user_name(cursor, main_row.get("sqr")),
+            "sjzg": resolve_user_name(cursor, main_row.get("sjzg")),
             "sqrq": text(main_row.get("sqrq")),
             "backCampus": back_campus,
             "yjfcsj": expect_back,

@@ -17,13 +17,13 @@
 pip install -r requirements.txt
 cp .env.example .env                    # 必须填 OA_DB_PASSWORD，否则启动即退出
 python db_check.py                      # 先验配置/网络/认证，全 OK 再启动
-python selftest.py                      # 逻辑自检，718 项，不连库
+python selftest.py                      # 逻辑自检，834 项，不连库
 python app.py                           # 默认只绑 127.0.0.1:5000
 ```
 
 `db_check.py` 会把 `18456` 这类错误码翻译成具体处置（密码错 / 账号未启用 / 未开混合验证 / 无权访问库）。连不上库时先跑它，别猜。
 
-数据库用**只读账号**（默认 `oaflask`，17 张表 SELECT 权限）。本服务只做 SELECT，别用 `sa` —— 建号与授权 SQL 见 `MANUAL.md` 7.1。新增流程须同步补 `GRANT SELECT`。
+数据库用**只读账号**（默认 `oaflask`，19 张表 SELECT 权限）。本服务只做 SELECT，别用 `sa` —— 建号与授权 SQL 见 `MANUAL.md` 7.1。新增流程须同步补 `GRANT SELECT`。
 
 ## 出错时先看哪里
 
@@ -58,13 +58,13 @@ app.py              应用工厂 create_app()：蓝图注册、CORS、ProxyFix�
 config.py           所有配置的唯一来源（只读环境变量，_env_int 安全解析）
 db.py               SQL Server 连接 + 4 个字段解析器 + 流转日志
 logger_admin.py     jsonl 访问日志读写与聚合（含 trace_id）
-console_admin.py    统一运维后台 /admin/login：登录卡 + 图形化大盘/服务目录/日志审计/系统设置
+console_admin.py    统一运维后台 /admin/login：登录卡 + 图形化大盘/服务目录/日志审计/告警/系统设置/异常请求
 auth_admin.py       后台登录校验、会话、限流、改密、审计
 probe.py            健康探针：数据库 + 四个流程跑真实查询函数，结果落盘 logs/health.json
 routes/             permit_api（业务接口，四个 build 共用 handle_build_route）
 services/           common（缓存/签名/模板注入）+ 四个流程各一个查询文件
 templates/          四个 H5 版式（HTML 全在这里，service 里没有 HTML；726 为独立测试版模板）
-selftest.py         718 项逻辑自检（签名/缓存/取参/模板注入/CORS/错误码/健康端点/追踪/四个流程）
+selftest.py         834 项逻辑自检（签名/缓存/取参/模板注入/CORS/错误码/健康端点/追踪/四个流程/后台）
 ```
 
 ## 常用脚本
@@ -96,7 +96,7 @@ rm -f /www/wwwroot/OA-Flask/data/www/spa/H5/*/*.html
 ## 安全约定
 
 - 数据库密码、API Token、HMAC 密钥**只走环境变量**，仓库内无真实值。
-- 数据库账号是**只读账号**，只对本项目用到的表有 `SELECT`（清单见 `MANUAL.md` 7.1，当前 17 张）。新增流程必须同步补授权。
+- 数据库账号是**只读账号**，只对本项目用到的表有 `SELECT`（清单见 `MANUAL.md` 7.1，当前 19 张）。新增流程必须同步补授权。
 - `.env` / `logs/` / `data/` 已在 `.gitignore` 排除。
 - 鉴权留空时启动会在 stderr 打警告 —— 内网可接受，但不能是"没人知道没开"。`EXIT_PERMIT_API_TOKEN` 留空即全站裸奔。
 - 每个请求自动带 `X-Request-Id`（调用方给且合规就原样用，否则服务端生成），响应头回写，`logs/api_access.jsonl` 的 `trace_id` 字段与之对应，后台页时间列下方是可复制的 trace_id。
