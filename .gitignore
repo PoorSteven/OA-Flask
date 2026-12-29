@@ -31,3 +31,4 @@ python-*.exe
 # 本地运行产物，不进仓库
 gunicorn.pid
 *.pid
+*.miora
