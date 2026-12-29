@@ -1,19 +1,21 @@
 import logging
+import os
 import re
 import threading
 import time
 from datetime import datetime
 from flask import Blueprint, request, jsonify, make_response, send_from_directory
+from werkzeug.exceptions import NotFound
 from config import (
     SPA_ROOT_DIR,
     API_AUTH_TOKEN,
     RATE_LIMIT_PER_MINUTE,
     RATE_LIMIT_WINDOW_SECONDS,
 )
-from flows import FLOWS
+from flows import FLOWS, flow_by_dir
 from logger_admin import get_client_ip, record_api_log
 from db import DbError, describe_db_error, describe_connect_error
-from services.common import generate_or_read_page, verify_page_token, safe_compare
+from services.common import generate_or_read_page, verify_page_token, safe_compare, read_html_file
 import metrics as _metrics
 
 logger = logging.getLogger(__name__)
@@ -94,6 +96,33 @@ def is_rate_limited(client_ip: str) -> bool:
     return n > limit
 
 
+# ---- 负缓存：对“单据不存在”的请求短时间内不再重复查库，防止枚举刷库 ----
+# 扫码页是公开可访问的（密钥留空模式下无签名），攻击者可遍历 /spa/H5/exit/1.html ... 来探测单号；
+# 对查库确认不存在的单，300 秒内直接 404，不再进数据库。最多留 4096 条，过期条目按需清理。
+_NEG_CACHE_TTL_SECONDS = 300
+_neg_cache = {}  # "dir/req_id" -> fail_ts
+_neg_cache_lock = threading.Lock()
+
+
+def _neg_cache_check(key: str) -> bool:
+    """命中负缓存返回 True：该单 N 秒内已确认不存在，直接 404，不进数据库。"""
+    now = time.time()
+    with _neg_cache_lock:
+        ts = _neg_cache.get(key)
+        if ts is not None and now - ts < _NEG_CACHE_TTL_SECONDS:
+            return True
+        if len(_neg_cache) > 4096:
+            cutoff = now - _NEG_CACHE_TTL_SECONDS
+            for k in [k for k, v in _neg_cache.items() if v < cutoff]:
+                _neg_cache.pop(k, None)
+        return False
+
+
+def _neg_cache_record(key: str) -> None:
+    with _neg_cache_lock:
+        _neg_cache[key] = time.time()
+
+
 # SPA 白名单正则：从 flows 注册表生成，新增流程自动多一个目录名。
 # 必须在模块级编译一次（不是每次请求），且 alternation 按长度降序排，
 # 防止 "exit" 抢先匹配掉 "temp-exit" 的前缀（正则左到右短路匹配）。
@@ -103,28 +132,193 @@ _SPA_RE = re.compile(r"^H5/(" + _SPA_DIR_ALT + r")/(\d+)\.html$")
 
 @permit_bp.route("/spa/<path:filename>")
 def serve_spa_file(filename):
-    """只放行 H5/<注册表目录>/<数字>.html 形状，目录来自 flows 注册表。
-
-    正则白名单挡住 `../` 穿越（send_from_directory 本身也会拦，但先挡一层
-    就不会出现路径探测的 404 噪音）；配了签名密钥时还要求 e/s 有效。
+    """扫码静态页：白名单路径 + 签名校验，命中缓存页则直接送文件；
+    文件缺失时按目录反查流程，现场查库渲染并落盘（缺页自愈）后再返回——
+    正好覆盖「OA 二维码在归档 build 前就已打印、扫码时页面尚未落盘」的场景。
+    所有分支都写访问日志（page_view / 403 / 404 / 503 / 500），运维后台
+    「日志审计」可按动作与单号过滤，排障不用凭经验猜。
+    不存在的单号还走 5 分钟负缓存，防止遍历 requestid 刷库枚举。
     """
+    t0 = time.perf_counter()
+    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    client_ip = get_client_ip()
+    req_path = request.path
+
     norm = filename.replace("\\", "/").lstrip("/")
     m = _SPA_RE.match(norm)
     if not m:
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": "",
+            "status_code": 403,
+            "action": "error",
+            "duration_ms": dur,
+            "msg": "路径不在白名单内",
+        })
         return jsonify({"code": 403, "msg": "禁止访问该资源"}), 403
+
+    dir_name = m.group(1)
+    req_id = m.group(2)
 
     # 配了密钥就必须带有效签名；未配则沿用旧行为（永不过期）
     ok, reason = verify_page_token(
-        m.group(2),
+        req_id,
         (request.args.get("e") or "").strip(),
         (request.args.get("s") or "").strip(),
     )
     if not ok:
-        return jsonify({"code": 403, "msg": reason}), 403
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": req_id,
+            "status_code": 403,
+            "action": "error",
+            "duration_ms": dur,
+            "msg": f"签名校验失败: {reason or '未知原因'}",
+        })
+        return jsonify({"code": 403, "msg": reason or "签名校验失败"}), 403
 
-    resp = make_response(send_from_directory(SPA_ROOT_DIR, norm))
-    resp.headers["Cache-Control"] = "private, no-store, must-revalidate"
-    return resp
+    file_path = os.path.join(SPA_ROOT_DIR, norm)
+
+    # 缓存命中：直接送文件，记 page_view
+    if os.path.isfile(file_path):
+        try:
+            resp = make_response(send_from_directory(SPA_ROOT_DIR, norm))
+        except NotFound:
+            pass  # 竞态：检查后文件被删，落入下面的缺页自愈分支
+        else:
+            dur = round((time.perf_counter() - t0) * 1000, 1)
+            record_api_log({
+                "timestamp": now_ts,
+                "client_ip": client_ip,
+                "method": request.method,
+                "path": req_path,
+                "requestid": req_id,
+                "status_code": 200,
+                "action": "page_view",
+                "duration_ms": dur,
+                "msg": "缓存页命中",
+            })
+            resp.headers["Cache-Control"] = "private, no-store, must-revalidate"
+            return resp
+
+    # 缺页自愈：按目录反查流程，现场查库渲染并落盘，再把落盘版本送给浏览器
+    flow = flow_by_dir(dir_name)
+    if flow is None:
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": req_id,
+            "status_code": 404,
+            "action": "error",
+            "duration_ms": dur,
+            "msg": f"未注册的 SPA 目录: {dir_name}",
+        })
+        return jsonify({"code": 404, "msg": f"单据不存在或尚未归档: {req_id}", "requestid": req_id}), 404
+
+    # 负缓存：该单近期已确认不存在，直接 404，不进库防刷
+    neg_key = f"{dir_name}/{req_id}"
+    if _neg_cache_check(neg_key):
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": req_id,
+            "status_code": 404,
+            "action": "error",
+            "duration_ms": dur,
+            "msg": "单据不存在（负缓存命中，未查库）",
+        })
+        return jsonify({"code": 404, "msg": f"单据不存在或尚未归档: {req_id}", "requestid": req_id}), 404
+
+    try:
+        res = generate_or_read_page(req_id, flow.output_dir, flow.url_prefix, flow.query_fn, flow.render_fn)
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": req_id,
+            "status_code": 200,
+            "action": "page_view",
+            "duration_ms": dur,
+            "msg": f"缺页自愈：{res.get('msg')}",
+            "hash": res.get("hash"),
+        })
+        html_str = read_html_file(file_path)
+        resp = make_response(html_str)
+        resp.headers["Content-Type"] = "text/html; charset=utf-8"
+        resp.headers["Cache-Control"] = "private, no-store, must-revalidate"
+        return resp
+    except LookupError as e:
+        _neg_cache_record(neg_key)
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": req_id,
+            "status_code": 404,
+            "action": "error",
+            "duration_ms": dur,
+            "msg": f"单据不存在: {req_id}",
+        })
+        return jsonify({"code": 404, "msg": f"单据不存在或尚未归档: {req_id}", "requestid": req_id}), 404
+    except DbError as e:
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        err_code, _err_hint = describe_db_error(e.cause)
+        logger.error("扫码页面数据库异常 stage=%s requestid=%s code=%s err=%s",
+                     e.stage, req_id, err_code, e.cause, exc_info=True)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": req_id,
+            "status_code": 503,
+            "action": "error",
+            "duration_ms": dur,
+            "msg": f"数据库异常（{e.stage}）" + (f" 错误码 {err_code}" if err_code else ""),
+            "error_stage": e.stage,
+            "error_code": err_code,
+        })
+        return jsonify({
+            "code": 503,
+            "msg": f"数据库访问失败（{e.stage}），请稍后重试",
+            "requestid": req_id,
+            "stage": e.stage,
+            "error_code": err_code,
+        }), 503
+    except Exception as e:
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        logger.exception("扫码页面生成失败，requestid=%s", req_id)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": req_id,
+            "status_code": 500,
+            "action": "error",
+            "duration_ms": dur,
+            "msg": "服务处理异常",
+            "error_detail": f"{type(e).__name__}: {e}",
+        })
+        return jsonify({"code": 500, "msg": "服务处理异常，请稍后重试", "requestid": req_id}), 500
 
 
 def handle_build_route(flow):

@@ -95,6 +95,7 @@ FLOWS: tuple = (
 
 _BY_TAG = {f.tag: f for f in FLOWS}
 _BY_ROUTE = {f.route: f for f in FLOWS}
+_BY_DIR = {f.dir_name: f for f in FLOWS}
 
 
 def get_flow(tag: str):
@@ -105,6 +106,11 @@ def get_flow(tag: str):
 def flow_by_route(path: str):
     """按 build 接口路径反查流程定义（指标打标签、限流分流用）。"""
     return _BY_ROUTE.get(path)
+
+
+def flow_by_dir(dir_name: str):
+    """按 SPA 缓存目录名反查流程定义（缺页自愈用：/spa/H5/<dir>/<id>.html → flow）。"""
+    return _BY_DIR.get(dir_name)
 
 
 def validate_registry() -> list:

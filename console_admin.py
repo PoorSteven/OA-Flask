@@ -1962,7 +1962,7 @@ def _render_logs(data: dict, args) -> str:
     rows_html = []
     for r in logs:
         sc = int(r.get("status_code") or 0)
-        badge_cls = "err" if _is_fail(r) else ("ok" if r.get("action") == "read_existing" else "warn")
+        badge_cls = "err" if _is_fail(r) else ("ok" if r.get("action") in ("read_existing", "page_view") else "warn")
         err_html = f"<br><small class='bad'>{escape(str(r.get('error_detail') or ''))}</small>" if r.get("error_detail") else ""
         stage_html = f" <small class='bad'>[{escape(str(r.get('error_stage')))}]</small>" if r.get("error_stage") else ""
         tid = str(r.get("trace_id") or "").strip()
@@ -2007,6 +2007,7 @@ def _render_logs(data: dict, args) -> str:
     <option value="">全部动作</option>
     <option value="read_existing" {"selected" if action_q == "read_existing" else ""}>read_existing</option>
     <option value="overwrite_and_read" {"selected" if action_q == "overwrite_and_read" else ""}>overwrite_and_read</option>
+    <option value="page_view" {"selected" if action_q == "page_view" else ""}>page_view</option>
     <option value="error" {"selected" if action_q == "error" else ""}>error</option>
   </select>
   <button type="submit">查询</button>
