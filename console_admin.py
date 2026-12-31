@@ -1885,7 +1885,7 @@ def _logs_csv(rows: list) -> Response:
     """当前筛选结果导出 CSV（带 BOM，Excel 直开中文不乱码）。"""
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(("时间", "来源IP", "接口", "请求ID", "OA 流程号 / 单号", "单页地址", "动作", "状态码", "耗时(ms)", "说明", "错误阶段", "错误详情", "trace_id"))
+    w.writerow(("时间", "来源IP", "接口", "请求ID", "OA 流程单号", "单页地址", "动作", "状态码", "耗时(ms)", "说明", "错误阶段", "错误详情", "trace_id"))
     _meta_cache: dict = {}
     for r in rows:
         tag, meta_rid = _meta_of(str(r.get("path") or ""), str(r.get("requestid") or "").strip())
@@ -1895,9 +1895,7 @@ def _logs_csv(rows: list) -> Response:
             if mrow is None:
                 mrow = query_flow_meta(tag, meta_rid)
                 _meta_cache[key] = mrow
-            wf = mrow.get("workflowid")
-            bill = mrow.get("bill_no")
-            flow_txt = f"{wf or '—'} / {bill or '—'}" if (wf is not None or bill is not None) else "—"
+            flow_txt = mrow.get("bill_no") or "—"
         else:
             flow_txt = "—"
         vals = [_csv_safe(r.get(c)) for c in _LOG_CSV_COLS]
@@ -2030,10 +2028,11 @@ def _render_logs(data: dict, args) -> str:
         mrow = meta.get((tag, meta_rid), {"workflowid": None, "bill_no": None}) if tag else {"workflowid": None, "bill_no": None}
         wf = mrow.get("workflowid")
         bill = mrow.get("bill_no")
-        if wf is None and bill is None:
-            meta_cell = "<td class='bad' title='未查到 OA 流程元数据（单号不存在或非注册路径，疑似异常访问）'>— / —</td>"
+        wf_hint = f"workflowid={wf}" if wf is not None else "无 workflowid"
+        if bill is None:
+            meta_cell = (f"<td class='bad' title='未查到 OA 流程单号（{escape(wf_hint)}，单号不存在或非注册路径，疑似异常访问）'>—</td>")
         else:
-            meta_cell = f"<td>{escape(str(wf) or '—')} / {escape(bill or '—')}</td>"
+            meta_cell = f"<td title='{escape(wf_hint)}'>{escape(str(bill))}</td>"
         rows_html.append(
             f"<tr><td>{escape(str(r.get('timestamp') or ''))}{tid_html}</td>"
             f"<td>{escape(str(r.get('client_ip') or ''))}</td>"
@@ -2075,7 +2074,7 @@ def _render_logs(data: dict, args) -> str:
   <a href="{escape(_log_query(req_q, path_q, action_q, ip_q, limit, page, export=True))}" style="font-size:13px">导出筛选结果 CSV</a>
 </form>
 <div class="tbl-wrap"><table>
-<thead><tr><th>时间</th><th>来源IP</th><th>接口</th><th>单据ID</th><th>OA 流程号 / 单号</th><th>结果/状态</th><th>耗时</th><th>说明与异常</th></tr></thead>
+<thead><tr><th>时间</th><th>来源IP</th><th>接口</th><th>单据ID</th><th>OA 流程单号</th><th>结果/状态</th><th>耗时</th><th>说明与异常</th></tr></thead>
 <tbody>{body_rows}</tbody></table></div>
 <p class="hint" style="margin:10px 0 0">第 {page} 页 · 每页 {limit} 条 · 本页 {total_cnt} 条
 {f'<a href="{escape(_log_query(req_q, path_q, action_q, ip_q, limit, page - 1))}">上一页</a>' if page > 1 else ""}
