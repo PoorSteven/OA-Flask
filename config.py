@@ -84,6 +84,11 @@ MAX_CONTENT_LENGTH = _env_int("EXIT_MAX_CONTENT_LENGTH", 32 * 1024 * 1024)
 RATE_LIMIT_PER_MINUTE = _env_int("EXIT_RATE_LIMIT_PER_MINUTE", 0)
 RATE_LIMIT_WINDOW_SECONDS = _env_int("EXIT_RATE_LIMIT_WINDOW_SECONDS", 60)
 
+# 扫码页单 IP 错误熔断（默认开）：同一 IP 在窗口内 403/404 超阈值，封一个窗口，
+# 挡住遍历单号 / 暴力签名；误触发的正常用户等一个窗口即自动恢复。
+SPA_FAIL_MAX_PER_WINDOW = _env_int("SPA_FAIL_MAX_PER_WINDOW", 30)
+SPA_FAIL_WINDOW_SECONDS = _env_int("SPA_FAIL_WINDOW_SECONDS", 60)
+
 # 数据库配置（优先读环境变量）
 # user 默认用只读账号 oaflask：本服务只做 SELECT，用 sa 等于把写权限挂在网上
 SQLSERVER_CONFIG = {

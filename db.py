@@ -3,6 +3,8 @@ import re
 from html import unescape
 import pymssql
 from config import SQLSERVER_CONFIG
+from flows import get_flow
+from services.common import text
 
 logger = logging.getLogger(__name__)
 
@@ -310,6 +312,44 @@ def query_flow_status(cursor, req_id: int, complete_node: str = "") -> tuple:
     if hit:
         return ("已审批", "ok")
     return base
+
+
+def query_flow_meta(tag: str, req_id: int) -> dict:
+    """返回单据的 OA 流程元数据：{"workflowid": int|None, "bill_no": str|None}。
+
+    只读，绝不向上抛 DbError：日志审计只做辅助展示，查 meta 失败不应让
+    后台日志页 500。查不到记录（或单号根本不存在）两字段皆为 None——
+    后台按此列即可快速把「有人扫不存在的单号」与正常订单区分开。
+    """
+    flow = get_flow(tag)
+    if not flow or not (1 <= req_id <= 10 ** 18):
+        return {"workflowid": None, "bill_no": None}
+    out = {"workflowid": None, "bill_no": None}
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor(as_dict=True)
+        run_query(cursor, "flow.meta.base",
+                  "SELECT TOP 1 workflowid FROM workflow_requestbase WHERE requestid = %s",
+                  (req_id,))
+        row = cursor.fetchone()
+        if row and row.get("workflowid") is not None:
+            out["workflowid"] = int(row["workflowid"])
+        run_query(cursor, f"flow.meta.{tag}",
+                  f"SELECT TOP 1 lcbh FROM {flow.table} WHERE requestId = %s",
+                  (req_id,))
+        row = cursor.fetchone()
+        if row:
+            out["bill_no"] = text(row.get("lcbh")) or None
+    except Exception:  # noqa: BLE001 - 审计展示兜底，绝不因查 meta 让后台 500
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return out
 
 
 def _has_node_approved(cursor, req_id: int, node_ids: list) -> bool:

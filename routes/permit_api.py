@@ -11,6 +11,8 @@ from config import (
     API_AUTH_TOKEN,
     RATE_LIMIT_PER_MINUTE,
     RATE_LIMIT_WINDOW_SECONDS,
+    SPA_FAIL_MAX_PER_WINDOW,
+    SPA_FAIL_WINDOW_SECONDS,
 )
 from flows import FLOWS, flow_by_dir
 from logger_admin import get_client_ip, record_api_log
@@ -123,6 +125,51 @@ def _neg_cache_record(key: str) -> None:
         _neg_cache[key] = time.time()
 
 
+# 单 IP 错误熔断：同一 IP 在窗口内 403/404 超阈值（默认 30 次/60 秒），封一个窗口。
+# 正常扫码触达不了这个阈值；命中后大概率是遍历单号 / 暴力签名，配合负缓存一起挡刷。
+_fail_lock = threading.Lock()
+_fail_hits = {}  # (client_ip, win_start) -> [count, blocked_until]
+
+
+def _fail_blocked(client_ip: str) -> bool:
+    """记录一次错误并判断该 IP 是否进入熔封期。命中返回 True，调用方应直接 429。"""
+    now = time.time()
+    win = int(now // SPA_FAIL_WINDOW_SECONDS)
+    key = (client_ip or "-", win)
+    with _fail_lock:
+        slot = _fail_hits.get(key)
+        if slot is None:
+            slot = [0, 0.0]
+            _fail_hits[key] = slot
+        count, blocked_until = slot
+        if now < blocked_until:
+            return True
+        slot[0] = count + 1
+        if slot[0] > SPA_FAIL_MAX_PER_WINDOW:
+            slot[1] = now + SPA_FAIL_WINDOW_SECONDS
+            return True
+        return False
+
+
+def _spa_circuit_break(client_ip: str, t0: float, now_ts: str):
+    """单 IP 错误熔断命中时返回 429 响应（并已写访问日志），未命中返回 None。"""
+    if not _fail_blocked(client_ip):
+        return None
+    dur = round((time.perf_counter() - t0) * 1000, 1)
+    record_api_log({
+        "timestamp": now_ts,
+        "client_ip": client_ip,
+        "method": request.method,
+        "path": request.path,
+        "requestid": "",
+        "status_code": 429,
+        "action": "error",
+        "duration_ms": dur,
+        "msg": "扫码页单 IP 错误过于频繁，已临时拦截",
+    })
+    return jsonify({"code": 429, "msg": "请求过于频繁，已临时拦截，请稍后重试"}), 429
+
+
 # SPA 白名单正则：从 flows 注册表生成，新增流程自动多一个目录名。
 # 必须在模块级编译一次（不是每次请求），且 alternation 按长度降序排，
 # 防止 "exit" 抢先匹配掉 "temp-exit" 的前缀（正则左到右短路匹配）。
@@ -144,9 +191,28 @@ def serve_spa_file(filename):
     client_ip = get_client_ip()
     req_path = request.path
 
+    # 扫码页按来源 IP 频控（EXIT_RATE_LIMIT_PER_MINUTE>0 时启动）；配合下方熔断，挡刷单/扫枚举
+    if is_rate_limited(client_ip):
+        dur = round((time.perf_counter() - t0) * 1000, 1)
+        record_api_log({
+            "timestamp": now_ts,
+            "client_ip": client_ip,
+            "method": request.method,
+            "path": req_path,
+            "requestid": "",
+            "status_code": 429,
+            "action": "error",
+            "duration_ms": dur,
+            "msg": f"请求过于频繁（限流 {RATE_LIMIT_PER_MINUTE} 次/{RATE_LIMIT_WINDOW_SECONDS} 秒）",
+        })
+        return jsonify({"code": 429, "msg": "Too Many Requests，请稍后重试"}), 429
+
     norm = filename.replace("\\", "/").lstrip("/")
     m = _SPA_RE.match(norm)
     if not m:
+        cb = _spa_circuit_break(client_ip, t0, now_ts)
+        if cb is not None:
+            return cb
         dur = round((time.perf_counter() - t0) * 1000, 1)
         record_api_log({
             "timestamp": now_ts,
@@ -171,6 +237,9 @@ def serve_spa_file(filename):
         (request.args.get("s") or "").strip(),
     )
     if not ok:
+        cb = _spa_circuit_break(client_ip, t0, now_ts)
+        if cb is not None:
+            return cb
         dur = round((time.perf_counter() - t0) * 1000, 1)
         record_api_log({
             "timestamp": now_ts,
@@ -212,6 +281,9 @@ def serve_spa_file(filename):
     # 缺页自愈：按目录反查流程，现场查库渲染并落盘，再把落盘版本送给浏览器
     flow = flow_by_dir(dir_name)
     if flow is None:
+        cb = _spa_circuit_break(client_ip, t0, now_ts)
+        if cb is not None:
+            return cb
         dur = round((time.perf_counter() - t0) * 1000, 1)
         record_api_log({
             "timestamp": now_ts,
@@ -229,6 +301,9 @@ def serve_spa_file(filename):
     # 负缓存：该单近期已确认不存在，直接 404，不进库防刷
     neg_key = f"{dir_name}/{req_id}"
     if _neg_cache_check(neg_key):
+        cb = _spa_circuit_break(client_ip, t0, now_ts)
+        if cb is not None:
+            return cb
         dur = round((time.perf_counter() - t0) * 1000, 1)
         record_api_log({
             "timestamp": now_ts,
@@ -265,6 +340,9 @@ def serve_spa_file(filename):
         return resp
     except LookupError as e:
         _neg_cache_record(neg_key)
+        cb = _spa_circuit_break(client_ip, t0, now_ts)
+        if cb is not None:
+            return cb
         dur = round((time.perf_counter() - t0) * 1000, 1)
         record_api_log({
             "timestamp": now_ts,
@@ -279,6 +357,9 @@ def serve_spa_file(filename):
         })
         return jsonify({"code": 404, "msg": f"单据不存在或尚未归档: {req_id}", "requestid": req_id}), 404
     except DbError as e:
+        cb = _spa_circuit_break(client_ip, t0, now_ts)
+        if cb is not None:
+            return cb
         dur = round((time.perf_counter() - t0) * 1000, 1)
         err_code, _err_hint = describe_db_error(e.cause)
         logger.error("扫码页面数据库异常 stage=%s requestid=%s code=%s err=%s",
@@ -304,6 +385,9 @@ def serve_spa_file(filename):
             "error_code": err_code,
         }), 503
     except Exception as e:
+        cb = _spa_circuit_break(client_ip, t0, now_ts)
+        if cb is not None:
+            return cb
         dur = round((time.perf_counter() - t0) * 1000, 1)
         logger.exception("扫码页面生成失败，requestid=%s", req_id)
         record_api_log({

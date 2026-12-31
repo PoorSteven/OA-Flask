@@ -40,8 +40,9 @@ import config as _config
 import metrics as _metrics
 from auth_admin import is_admin_allowed, is_authenticated, require_admin
 from config import APP_AUTHOR, APP_GIT_COMMIT, APP_VERSION
-from flows import FLOWS, flow_by_route
+from flows import FLOWS, flow_by_route, flow_by_dir
 from logger_admin import aggregate_logs_since, read_recent_logs, trim_jsonl_if_needed
+from db import query_flow_meta
 from probe import INTERVAL as PROBE_INTERVAL, get_health, load_cached, read_history
 
 console_bp = Blueprint("admin_console", __name__)
@@ -1853,7 +1854,7 @@ def _log_page_url(row: dict) -> str:
     return make_page_url(flow.url_prefix, rid)
 
 
-def _log_query(req_q: str, path_q: str, action_q: str, limit: int, page: int, export: bool = False) -> str:
+def _log_query(req_q: str, path_q: str, action_q: str, ip_q: str, limit: int, page: int, export: bool = False) -> str:
     from urllib.parse import urlencode
 
     q = {"tab": "logs"}
@@ -1863,6 +1864,8 @@ def _log_query(req_q: str, path_q: str, action_q: str, limit: int, page: int, ex
         q["path"] = path_q
     if action_q:
         q["action"] = action_q
+    if ip_q:
+        q["client_ip"] = ip_q
     if limit != _LOG_LIMIT_DEFAULT:
         q["limit"] = limit
     if page > 1:
@@ -1882,20 +1885,53 @@ def _logs_csv(rows: list) -> Response:
     """当前筛选结果导出 CSV（带 BOM，Excel 直开中文不乱码）。"""
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(("时间", "来源IP", "接口", "请求ID", "单页地址", "动作", "状态码", "耗时(ms)", "说明", "错误阶段", "错误详情", "trace_id"))
+    w.writerow(("时间", "来源IP", "接口", "请求ID", "OA 流程号 / 单号", "单页地址", "动作", "状态码", "耗时(ms)", "说明", "错误阶段", "错误详情", "trace_id"))
+    _meta_cache: dict = {}
     for r in rows:
+        tag, meta_rid = _meta_of(str(r.get("path") or ""), str(r.get("requestid") or "").strip())
+        if tag:
+            key = (tag, meta_rid)
+            mrow = _meta_cache.get(key)
+            if mrow is None:
+                mrow = query_flow_meta(tag, meta_rid)
+                _meta_cache[key] = mrow
+            wf = mrow.get("workflowid")
+            bill = mrow.get("bill_no")
+            flow_txt = f"{wf or '—'} / {bill or '—'}" if (wf is not None or bill is not None) else "—"
+        else:
+            flow_txt = "—"
         vals = [_csv_safe(r.get(c)) for c in _LOG_CSV_COLS]
-        vals.insert(4, _csv_safe(_log_page_url(r)))
+        vals.insert(4, _csv_safe(flow_txt))
+        vals.insert(5, _csv_safe(_log_page_url(r)))
         w.writerow(vals)
     fn = f"logs_{time.strftime('%Y%m%d_%H%M%S')}.csv"
     return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 
+def _meta_of(path: str, rid_raw: str) -> tuple:
+    """把日志行的路径/单据ID 反查回 (tag, req_id)；找不到返回 (None, None)。
+
+    与 _render_logs 批量预查、表格行渲染、CSV 导出共用这一套反查规则：
+    /spa/H5/<dir>/<id>.html 走 flow_by_dir，其余（/api/*/build-by-req 等）
+    走 flow_by_route。单号必须是 1~18 位纯数字，避免把脏数据拼进查库。
+    """
+    m = re.match(r"^/spa/H5/([^/]+)/(\d+)\.html$", str(path or ""))
+    if m:
+        f = flow_by_dir(m.group(1))
+        if f:
+            return f.tag, int(m.group(2))
+    f = flow_by_route(str(path or ""))
+    if f and str(rid_raw).isdigit() and 0 < len(rid_raw) <= 18:
+        return f.tag, int(rid_raw)
+    return None, None
+
+
 def _render_logs(data: dict, args) -> str:
     req_q = (args.get("requestid") or "").strip()
     path_q = (args.get("path") or "").strip()
     action_q = (args.get("action") or "").strip()
+    ip_q = (args.get("client_ip") or "").strip()
     try:
         limit = int(args.get("limit") or _LOG_LIMIT_DEFAULT)
     except (TypeError, ValueError):
@@ -1914,6 +1950,8 @@ def _render_logs(data: dict, args) -> str:
     # 多取 1 条判断是否有下一页
     logs = read_recent_logs(limit=limit + 1, req_filter=req_q, path_filter=path_q,
                             action_filter=action_q, offset=(page - 1) * limit)
+    if ip_q:
+        logs = [r for r in logs if str(r.get("client_ip") or "") == ip_q]
     has_next = len(logs) > limit
     logs = logs[:limit]
     health = get_health(force=args.get("probe") == "1")
@@ -1959,6 +1997,16 @@ def _render_logs(data: dict, args) -> str:
     err_cnt = sum(1 for x in logs if _is_fail(x))
     avg_ms = round(sum(float(x.get("duration_ms") or 0) for x in logs) / total_cnt, 1) if total_cnt else 0
 
+    # ---- 批量把当前页日志的单据关联到 OA 流程编号 / 单号（仅查当前页，不拖慢翻页）----
+    # 路径两种形态都能反查：/spa/H5/<dir>/<id>.html（扫码页）和 /api/*/build-by-req（构建接口）。
+    # 查不到（不存在/异常访问）两字段皆为 None，前台用「—」标记，本身就是刷单/错单线索。
+    _meta_need = set()
+    for r in logs:
+        tag, meta_rid = _meta_of(str(r.get("path") or ""), str(r.get("requestid") or "").strip())
+        if tag:
+            _meta_need.add((tag, meta_rid))
+    meta = {(tag, rid): query_flow_meta(tag, rid) for tag, rid in _meta_need}
+
     rows_html = []
     for r in logs:
         sc = int(r.get("status_code") or 0)
@@ -1976,16 +2024,27 @@ def _render_logs(data: dict, args) -> str:
             _short = _pu.path
             url_html = (f"<br><a href='{escape(_rel)}' target='_blank' rel='noopener' "
                         f"title='{escape(page_url)}'><small>{escape(_short)}</small></a>")
+        # OA 流程号 / 单号：当前页已批量查好 meta；未查到（单号不存在/非注册路径/异常访问）
+        # 显示 "— / —" 并染成 bad（红色），供运维快速把刷单/错单线索挑出来。
+        tag, meta_rid = _meta_of(str(r.get("path") or ""), str(r.get("requestid") or "").strip())
+        mrow = meta.get((tag, meta_rid), {"workflowid": None, "bill_no": None}) if tag else {"workflowid": None, "bill_no": None}
+        wf = mrow.get("workflowid")
+        bill = mrow.get("bill_no")
+        if wf is None and bill is None:
+            meta_cell = "<td class='bad' title='未查到 OA 流程元数据（单号不存在或非注册路径，疑似异常访问）'>— / —</td>"
+        else:
+            meta_cell = f"<td>{escape(str(wf) or '—')} / {escape(bill or '—')}</td>"
         rows_html.append(
             f"<tr><td>{escape(str(r.get('timestamp') or ''))}{tid_html}</td>"
             f"<td>{escape(str(r.get('client_ip') or ''))}</td>"
             f"<td>{escape(str(r.get('path') or ''))}</td>"
             f"<td><b>{escape(str(r.get('requestid') or '—'))}</b>{url_html}</td>"
+            f"{meta_cell}"
             f"<td><span class='tag {badge_cls}'>{escape(str(r.get('action') or sc))} ({sc})</span></td>"
             f"<td>{escape(str(r.get('duration_ms') or 0))} ms</td>"
             f"<td>{escape(str(r.get('msg') or ''))}{stage_html}{err_html}</td></tr>"
         )
-    body_rows = "\n".join(rows_html) if rows_html else "<tr><td colspan='7' class='empty'>暂无匹配日志</td></tr>"
+    body_rows = "\n".join(rows_html) if rows_html else "<tr><td colspan='8' class='empty'>暂无匹配日志</td></tr>"
     flow_options_html = "\n".join(
         f'<option value="{escape(f.route)}" {"selected" if path_q == f.route else ""}>{escape(f.name)} ({escape(f.tag)})</option>'
         for f in FLOWS
@@ -2002,6 +2061,7 @@ def _render_logs(data: dict, args) -> str:
 <form class="flt" method="get" action="/admin/login">
   <input type="hidden" name="tab" value="logs" />
   <input type="text" name="requestid" placeholder="按 requestid 筛选" value="{escape(req_q)}" />
+  <input type="text" name="client_ip" placeholder="按来源IP筛选" value="{escape(ip_q)}" />
   <select name="path"><option value="">全部接口</option>{flow_options_html}</select>
   <select name="action">
     <option value="">全部动作</option>
@@ -2012,14 +2072,14 @@ def _render_logs(data: dict, args) -> str:
   </select>
   <button type="submit">查询</button>
   <a href="/admin/login?tab=logs" style="font-size:13px">重置</a>
-  <a href="{escape(_log_query(req_q, path_q, action_q, limit, page, export=True))}" style="font-size:13px">导出筛选结果 CSV</a>
+  <a href="{escape(_log_query(req_q, path_q, action_q, ip_q, limit, page, export=True))}" style="font-size:13px">导出筛选结果 CSV</a>
 </form>
 <div class="tbl-wrap"><table>
-<thead><tr><th>时间</th><th>来源IP</th><th>接口</th><th>单据ID</th><th>结果/状态</th><th>耗时</th><th>说明与异常</th></tr></thead>
+<thead><tr><th>时间</th><th>来源IP</th><th>接口</th><th>单据ID</th><th>OA 流程号 / 单号</th><th>结果/状态</th><th>耗时</th><th>说明与异常</th></tr></thead>
 <tbody>{body_rows}</tbody></table></div>
 <p class="hint" style="margin:10px 0 0">第 {page} 页 · 每页 {limit} 条 · 本页 {total_cnt} 条
-{f'<a href="{escape(_log_query(req_q, path_q, action_q, limit, page - 1))}">上一页</a>' if page > 1 else ""}
-{f'<a href="{escape(_log_query(req_q, path_q, action_q, limit, page + 1))}">下一页</a>' if has_next else ""}
+{f'<a href="{escape(_log_query(req_q, path_q, action_q, ip_q, limit, page - 1))}">上一页</a>' if page > 1 else ""}
+{f'<a href="{escape(_log_query(req_q, path_q, action_q, ip_q, limit, page + 1))}">下一页</a>' if has_next else ""}
 </p>"""
     return _shell_html("logs", body)
 
